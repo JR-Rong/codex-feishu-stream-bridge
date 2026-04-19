@@ -27,6 +27,46 @@ class IncomingMessage:
     root_id: str | None
 
 
+@dataclass(frozen=True)
+class SlashCommand:
+    raw_name: str
+    name: str
+    arguments: str = ""
+
+
+_COMMAND_ALIASES = {
+    "fast": "speed",
+    "plan": "plan-mode",
+}
+
+_SESSION_CONTROL_COMMANDS = {"new"}
+
+_PLAIN_TEXT_COMMANDS = {
+    "compact",
+    "control",
+    "feedback",
+    "fork",
+    "ide-context",
+    "mcp",
+    "memories",
+    "model",
+    "personality",
+    "plan-mode",
+    "prompts",
+    "reasoning",
+    "speed",
+    "status",
+}
+
+_UNSUPPORTED_COMMANDS = {
+    "help",
+    "hotkey-window-new",
+    "hotkey-window-resume",
+    "hotkey-window-select-project",
+    "review",
+}
+
+
 class CodexFeishuBridge:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
@@ -229,11 +269,138 @@ class CodexFeishuBridge:
             emoji_type=self.settings.feishu_ack_reaction,
         )
 
+    @staticmethod
+    def _parse_slash_command(text: str) -> SlashCommand | None:
+        normalized = (text or "").strip()
+        if not normalized.startswith("/"):
+            return None
+        first_token, _, remainder = normalized[1:].partition(" ")
+        raw_name = first_token.strip().lower()
+        if not raw_name:
+            return None
+        arguments = remainder.strip()
+        if raw_name.startswith("prompts:"):
+            return SlashCommand(raw_name=raw_name, name="prompts", arguments=raw_name.split(":", 1)[1].strip())
+        return SlashCommand(
+            raw_name=raw_name,
+            name=_COMMAND_ALIASES.get(raw_name, raw_name),
+            arguments=arguments,
+        )
+
+    @staticmethod
+    def _slash_command_catalog() -> dict[str, list[str]]:
+        return {
+            "1": ["/new"],
+            "2": [
+                "/compact",
+                "/control",
+                "/feedback",
+                "/fork",
+                "/ide-context",
+                "/mcp",
+                "/memories",
+                "/model",
+                "/personality",
+                "/plan",
+                "/plan-mode",
+                "/prompts:<id>",
+                "/reasoning",
+                "/speed",
+                "/fast",
+                "/status",
+            ],
+            "A": [
+                "/help",
+                "/review",
+                "/hotkey-window-new",
+                "/hotkey-window-resume",
+                "/hotkey-window-select-project",
+                "/<unknown>",
+            ],
+        }
+
+    @staticmethod
+    def _classify_slash_command(command: SlashCommand) -> str:
+        if command.name in _SESSION_CONTROL_COMMANDS:
+            return "1"
+        if command.name in _UNSUPPORTED_COMMANDS:
+            return "A"
+        if command.name in _PLAIN_TEXT_COMMANDS:
+            return "2"
+        return "A"
+
+    def _send_plain_text_reply(self, msg: IncomingMessage, text: str) -> None:
+        self.feishu.send_text_reply(
+            reply_to_message_id=msg.message_id,
+            text=text,
+            reply_in_thread=self._should_reply_in_thread(msg),
+        )
+
+    def _render_slash_command_reply(self, command: SlashCommand, *, session_key: str) -> str:
+        model_name = self.settings.codex_model or "default"
+        thread_id = self.thread_store.get(session_key) or "none"
+        update_interval_ms = round(self.settings.update_interval_sec * 1000)
+
+        if command.name == "compact":
+            return "/compact\nFeishu gateway 不执行 compact 压缩；如需新上下文，请使用 /new。"
+        if command.name == "control":
+            return "/control\nFeishu gateway 不支持桌面 control 能力。"
+        if command.name == "feedback":
+            return "/feedback\nFeishu gateway 未接入反馈提交通道。"
+        if command.name == "fork":
+            return "/fork\nFeishu gateway 暂未实现会话 fork。"
+        if command.name == "ide-context":
+            return "/ide-context\nFeishu gateway 不支持 IDE context 注入。"
+        if command.name == "mcp":
+            return "/mcp\nFeishu gateway 复用当前运行环境可用工具，不在飞书侧单独切换 MCP。"
+        if command.name == "memories":
+            memories_path = self.settings.codex_home or "未配置 CODEX_HOME"
+            return f"/memories\n当前 memories 目录: {memories_path}"
+        if command.name == "model":
+            return f"/model\n当前模型: {model_name}"
+        if command.name == "personality":
+            return "/personality\n当前 gateway 未单独维护 personality 档位；普通消息仍使用当前 Codex 默认配置。"
+        if command.name == "plan-mode":
+            return "/plan-mode\n当前 gateway 未单独维护 plan mode；普通消息仍使用当前 Codex 默认配置。"
+        if command.name == "prompts":
+            prompt_id = command.arguments or "<missing>"
+            return f"/prompts:{prompt_id}\nFeishu gateway 不加载桌面端自定义 prompts。"
+        if command.name == "reasoning":
+            return "/reasoning\n当前 gateway 未单独维护 reasoning 档位；普通消息仍使用当前 Codex 默认配置。"
+        if command.name == "speed":
+            return "/speed\n当前 gateway 未单独维护 speed 档位；普通消息仍使用当前 Codex 默认配置。"
+        if command.name == "status":
+            return (
+                "/status\n"
+                f"会话: {session_key}\n"
+                f"thread_id: {thread_id}\n"
+                f"模型: {model_name}\n"
+                f"刷新间隔: {update_interval_ms}ms\n"
+                f"工作目录: {self.settings.codex_workdir}"
+            )
+        return f"不支持的命令: /{command.raw_name}"
+
+    def _handle_slash_command(self, msg: IncomingMessage, command: SlashCommand, *, session_key: str) -> None:
+        route = self._classify_slash_command(command)
+        self.log.info(
+            "slash command: message_id=%s raw_name=%s normalized_name=%s route=%s",
+            msg.message_id,
+            command.raw_name,
+            command.name,
+            route,
+        )
+        if route == "1":
+            self.thread_store.delete(session_key)
+            self._send_plain_text_reply(
+                msg,
+                "/new\n已创建新会话。下一条普通消息会从空上下文开始。",
+            )
+            return
+        self._send_plain_text_reply(msg, self._render_slash_command_reply(command, session_key=session_key))
+
     def _process_message(self, msg: IncomingMessage) -> None:
         started = time.monotonic()
-        initial_footer = self._format_footer(usage=None, elapsed_sec=0.0, status="running")
         session_key = self._session_key_for_message(msg)
-        previous_thread_id = self.thread_store.get(session_key)
         self.log.info(
             "processing message: message_id=%s chat_id=%s chat_type=%s session_key=%s",
             msg.message_id,
@@ -248,6 +415,16 @@ class CodexFeishuBridge:
         except Exception:
             self.log.exception("ack reply failed for message_id=%s", msg.message_id)
 
+        command = self._parse_slash_command(msg.text)
+        if command is not None:
+            try:
+                self._handle_slash_command(msg, command, session_key=session_key)
+            except Exception:
+                self.log.exception("slash command failed for message_id=%s", msg.message_id)
+            return
+
+        initial_footer = self._format_footer(usage=None, elapsed_sec=0.0, status="running")
+        previous_thread_id = self.thread_store.get(session_key)
         reply_to_message_id = self._reply_target_message_id(msg)
         reply_in_thread = self._should_reply_in_thread(msg)
         session = PatchStreamingSession(

@@ -35,6 +35,20 @@ def make_settings() -> Settings:
     )
 
 
+def make_message(text: str, *, message_id: str = "om_test_msg") -> IncomingMessage:
+    return IncomingMessage(
+        message_id=message_id,
+        chat_id="oc_test_chat",
+        chat_type="p2p",
+        message_type="text",
+        text=text,
+        sender_open_id="ou_test_user",
+        sender_type="user",
+        mentioned=False,
+        root_id=None,
+    )
+
+
 class _FakeStdStream:
     def __init__(self, lines: list[str]) -> None:
         self._lines = lines
@@ -63,17 +77,7 @@ class BridgeAckTests(unittest.TestCase):
     def test_send_ack_reply_uses_message_reaction(self) -> None:
         bridge = CodexFeishuBridge(make_settings())
         bridge.feishu = Mock()
-        msg = IncomingMessage(
-            message_id="om_test_msg",
-            chat_id="oc_test_chat",
-            chat_type="p2p",
-            message_type="text",
-            text="hello",
-            sender_open_id="ou_test_user",
-            sender_type="user",
-            mentioned=False,
-            root_id=None,
-        )
+        msg = make_message("hello")
 
         bridge._send_ack_reply(msg)
 
@@ -84,17 +88,7 @@ class BridgeAckTests(unittest.TestCase):
 
     def test_private_chat_does_not_reply_in_thread(self) -> None:
         bridge = CodexFeishuBridge(make_settings())
-        msg = IncomingMessage(
-            message_id="om_test_msg",
-            chat_id="oc_test_chat",
-            chat_type="p2p",
-            message_type="text",
-            text="hello",
-            sender_open_id="ou_test_user",
-            sender_type="user",
-            mentioned=False,
-            root_id=None,
-        )
+        msg = make_message("hello")
 
         self.assertFalse(bridge._should_reply_in_thread(msg))
         self.assertEqual(bridge._reply_target_message_id(msg), "om_test_msg")
@@ -147,6 +141,135 @@ class ConfigTests(unittest.TestCase):
             settings = load_settings()
 
         self.assertEqual(settings.update_interval_sec, 0.1)
+
+
+class SlashCommandTests(unittest.TestCase):
+    def test_parse_slash_command_normalizes_aliases(self) -> None:
+        bridge = CodexFeishuBridge(make_settings())
+
+        command = bridge._parse_slash_command("/plan high")
+
+        self.assertIsNotNone(command)
+        assert command is not None
+        self.assertEqual(command.raw_name, "plan")
+        self.assertEqual(command.name, "plan-mode")
+        self.assertEqual(command.arguments, "high")
+
+    def test_slash_command_catalog_matches_supported_routes(self) -> None:
+        bridge = CodexFeishuBridge(make_settings())
+
+        catalog = bridge._slash_command_catalog()
+
+        self.assertEqual(set(catalog["1"]), {"/new"})
+        self.assertEqual(
+            set(catalog["2"]),
+            {
+                "/compact",
+                "/control",
+                "/feedback",
+                "/fork",
+                "/ide-context",
+                "/mcp",
+                "/memories",
+                "/model",
+                "/personality",
+                "/plan",
+                "/plan-mode",
+                "/prompts:<id>",
+                "/reasoning",
+                "/speed",
+                "/fast",
+                "/status",
+            },
+        )
+        self.assertEqual(
+            set(catalog["A"]),
+            {
+                "/help",
+                "/review",
+                "/hotkey-window-new",
+                "/hotkey-window-resume",
+                "/hotkey-window-select-project",
+                "/<unknown>",
+            },
+        )
+
+    def test_process_message_handles_new_without_starting_card_session(self) -> None:
+        bridge = CodexFeishuBridge(make_settings())
+        bridge.thread_store.set("p2p:oc_test_chat", "thread_old")
+        bridge.feishu = Mock()
+        bridge.streamer = Mock()
+
+        with patch("app.bridge.PatchStreamingSession") as session_cls:
+            bridge._process_message(make_message("/new"))
+
+        self.assertIsNone(bridge.thread_store.get("p2p:oc_test_chat"))
+        bridge.feishu.send_text_reply.assert_called_once()
+        bridge.streamer.stream_text.assert_not_called()
+        session_cls.assert_not_called()
+
+    def test_new_command_clears_stored_thread_for_next_normal_message(self) -> None:
+        bridge = CodexFeishuBridge(make_settings())
+        bridge.thread_store.set("p2p:oc_test_chat", "thread_old")
+        bridge.feishu = Mock()
+        bridge.streamer = Mock()
+        bridge.streamer.stream_text.return_value = TurnSnapshot(
+            answer_text="fresh session",
+            thread_id="thread_new",
+            usage=Usage(input_tokens=10, output_tokens=2, total_tokens=12),
+        )
+
+        with patch("app.bridge.PatchStreamingSession") as session_cls:
+            bridge._process_message(make_message("/new"))
+            bridge._process_message(make_message("hello", message_id="om_test_msg_2"))
+
+        bridge.streamer.stream_text.assert_called_once_with(
+            prompt="hello",
+            on_snapshot=unittest.mock.ANY,
+            thread_id=None,
+        )
+        session_cls.assert_called_once()
+
+    def test_model_command_replies_with_plain_text_not_card(self) -> None:
+        bridge = CodexFeishuBridge(make_settings())
+        bridge.feishu = Mock()
+        bridge.streamer = Mock()
+
+        with patch("app.bridge.PatchStreamingSession") as session_cls:
+            bridge._process_message(make_message("/model"))
+
+        bridge.feishu.send_text_reply.assert_called_once()
+        bridge.streamer.stream_text.assert_not_called()
+        session_cls.assert_not_called()
+
+    def test_unknown_slash_command_replies_with_plain_text_error(self) -> None:
+        bridge = CodexFeishuBridge(make_settings())
+        bridge.feishu = Mock()
+        bridge.streamer = Mock()
+
+        with patch("app.bridge.PatchStreamingSession") as session_cls:
+            bridge._process_message(make_message("/does-not-exist"))
+
+        bridge.feishu.send_text_reply.assert_called_once()
+        bridge.streamer.stream_text.assert_not_called()
+        session_cls.assert_not_called()
+
+    def test_normal_message_still_uses_streaming_card_path(self) -> None:
+        bridge = CodexFeishuBridge(make_settings())
+        bridge.feishu = Mock()
+        bridge.streamer = Mock()
+        bridge.streamer.stream_text.return_value = TurnSnapshot(
+            answer_text="ok",
+            usage=Usage(input_tokens=4, output_tokens=2, total_tokens=6),
+        )
+
+        with patch("app.bridge.PatchStreamingSession") as session_cls:
+            session_instance = session_cls.return_value
+            bridge._process_message(make_message("hello"))
+
+        session_cls.assert_called_once()
+        session_instance.start.assert_called_once_with()
+        bridge.feishu.send_text_reply.assert_not_called()
 
 
 class StreamParserTests(unittest.TestCase):
