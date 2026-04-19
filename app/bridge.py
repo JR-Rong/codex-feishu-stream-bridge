@@ -5,12 +5,12 @@ import logging
 import threading
 import time
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from .codex_exec_stream import CodexExecStreamer, Usage
+from .codex_exec_stream import CodexExecStreamer, TurnSnapshot, Usage
 from .config import Settings
-from .feishu import CardKitStreamingSession, FeishuAPI, PatchStreamingSession
+from .feishu import FeishuAPI, PatchStreamingSession
 from .thread_store import ThreadStore
 
 
@@ -51,8 +51,11 @@ class CodexFeishuBridge:
             return False
 
     def handle_event(self, event_payload: dict[str, Any]) -> None:
+        header = event_payload.get("header") or {}
+        self.log.info("event received: event_type=%s", header.get("event_type"))
         incoming = self._parse_incoming(event_payload)
         if incoming is None:
+            self.log.info("event ignored: unable to parse incoming message")
             return
         if self._is_duplicate(incoming.message_id):
             self.log.info("skip duplicate message: %s", incoming.message_id)
@@ -132,21 +135,66 @@ class CodexFeishuBridge:
                         text_parts.append(str(item.get("text") or ""))
         return "\n".join([p for p in text_parts if p])
 
-    def _format_footer(self, *, usage: Usage | None, elapsed_sec: float, ok: bool) -> str:
-        now_text = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
-        parts = [
-            "Agent: Codex Bridge",
-            f"Model: {self.settings.codex_model or 'default'}",
-            "Provider: Codex CLI",
-            f"Latency: {elapsed_sec:.1f}s",
-        ]
-        if usage and usage.total_tokens is not None:
-            parts.append(
-                f"Tokens: in={usage.input_tokens or 0}, out={usage.output_tokens or 0}, total={usage.total_tokens}"
-            )
-        parts.append(f"Status: {'done' if ok else 'failed'}")
-        parts.append(now_text)
-        return " | ".join(parts)
+    @staticmethod
+    def _format_duration(elapsed_sec: float) -> str:
+        total_sec = max(0, int(round(elapsed_sec)))
+        minutes, seconds = divmod(total_sec, 60)
+        hours, minutes = divmod(minutes, 60)
+        if hours > 0:
+            return f"{hours}h {minutes}m {seconds}s"
+        if minutes > 0:
+            return f"{minutes}m {seconds}s"
+        return f"{seconds}s"
+
+    @staticmethod
+    def _format_token_count(value: int | None) -> str:
+        if value is None:
+            return "0"
+        number = float(value)
+        if number >= 1_000_000:
+            return f"{number / 1_000_000:.1f}m"
+        if number >= 1_000:
+            return f"{number / 1_000:.1f}k"
+        return str(int(number))
+
+    @staticmethod
+    def _format_percent(numerator: int | None, denominator: int | None) -> str:
+        if numerator is None or denominator is None or denominator <= 0:
+            return "0%"
+        return f"{round((numerator / denominator) * 100):.0f}%"
+
+    @staticmethod
+    def _format_model_name(model: str | None) -> str:
+        if not model:
+            return "default"
+        normalized = model.replace("-", "")
+        return normalized
+
+    def _format_footer(self, *, usage: Usage | None, elapsed_sec: float, status: str) -> str:
+        beijing_tz = timezone(timedelta(hours=8))
+        now_text = datetime.now(beijing_tz).strftime("%Y-%m-%d %H:%M:%S")
+        status_map = {
+            "running": "未完成",
+            "completed": "已完成",
+            "failed": "失败",
+        }
+        status_text = status_map.get(status, "未完成")
+        model_name = self._format_model_name(self.settings.codex_model)
+
+        input_tokens = usage.input_tokens if usage else None
+        output_tokens = usage.output_tokens if usage else None
+        cached_input_tokens = usage.cached_input_tokens if usage else None
+        context_window = 1_000_000
+
+        first_line = f"{status_text} · 耗时 {self._format_duration(elapsed_sec)} · {model_name} · {now_text}"
+        second_line = (
+            f"↑ {self._format_token_count(input_tokens)} ↓ {self._format_token_count(output_tokens)}"
+            f" · 缓存 {self._format_token_count(cached_input_tokens)}/{self._format_token_count(input_tokens)}"
+            f" ({self._format_percent(cached_input_tokens, input_tokens)})"
+            f" · 上下文 {self._format_token_count(input_tokens)}/{self._format_token_count(context_window)}"
+            f" ({self._format_percent(input_tokens, context_window)})"
+        )
+        return f"{first_line}\n{second_line}"
 
     @staticmethod
     def _session_key_for_message(msg: IncomingMessage) -> str:
@@ -167,58 +215,77 @@ class CodexFeishuBridge:
         ]
         return any(marker in text for marker in markers)
 
+    def _should_reply_in_thread(self, msg: IncomingMessage) -> bool:
+        if msg.chat_type == "p2p":
+            return False
+        return self.settings.feishu_reply_in_thread
+
+    def _reply_target_message_id(self, msg: IncomingMessage) -> str | None:
+        return msg.message_id
+
+    def _send_ack_reply(self, msg: IncomingMessage) -> None:
+        self.feishu.add_message_reaction(
+            message_id=msg.message_id,
+            emoji_type=self.settings.feishu_ack_reaction,
+        )
+
     def _process_message(self, msg: IncomingMessage) -> None:
         started = time.monotonic()
-        initial_footer = self._format_footer(usage=None, elapsed_sec=0.0, ok=True)
+        initial_footer = self._format_footer(usage=None, elapsed_sec=0.0, status="running")
         session_key = self._session_key_for_message(msg)
         previous_thread_id = self.thread_store.get(session_key)
+        self.log.info(
+            "processing message: message_id=%s chat_id=%s chat_type=%s session_key=%s",
+            msg.message_id,
+            msg.chat_id,
+            msg.chat_type,
+            session_key,
+        )
 
-        session: PatchStreamingSession | CardKitStreamingSession
-        if self.settings.feishu_stream_mode == "cardkit":
-            session = CardKitStreamingSession(
-                api=self.feishu,
-                chat_id=msg.chat_id,
-                reply_to_message_id=msg.message_id,
-                reply_in_thread=self.settings.feishu_reply_in_thread,
-                header_title="Codex Stream",
-                footer_note=initial_footer,
-            )
-            try:
-                session.start()
-            except Exception:
-                self.log.exception("cardkit start failed, fallback to patch mode")
-                session = PatchStreamingSession(
-                    api=self.feishu,
-                    chat_id=msg.chat_id,
-                    reply_to_message_id=msg.message_id,
-                    reply_in_thread=self.settings.feishu_reply_in_thread,
-                    header_title="Codex Stream",
-                    footer_note=initial_footer,
-                )
-                session.start()
-        else:
-            session = PatchStreamingSession(
-                api=self.feishu,
-                chat_id=msg.chat_id,
-                reply_to_message_id=msg.message_id,
-                reply_in_thread=self.settings.feishu_reply_in_thread,
-                header_title="Codex Stream",
-                footer_note=initial_footer,
-            )
+        try:
+            self._send_ack_reply(msg)
+            self.log.info("ack reply sent: message_id=%s", msg.message_id)
+        except Exception:
+            self.log.exception("ack reply failed for message_id=%s", msg.message_id)
+
+        reply_to_message_id = self._reply_target_message_id(msg)
+        reply_in_thread = self._should_reply_in_thread(msg)
+        session = PatchStreamingSession(
+            api=self.feishu,
+            chat_id=msg.chat_id,
+            reply_to_message_id=reply_to_message_id,
+            reply_in_thread=reply_in_thread,
+            header_title="Codex Stream",
+            footer_note=initial_footer,
+        )
+        try:
             session.start()
+        except Exception:
+            self.log.exception(
+                "session start failed: message_id=%s chat_id=%s chat_type=%s",
+                msg.message_id,
+                msg.chat_id,
+                msg.chat_type,
+            )
+            return
 
         last_update = 0.0
-        latest_text = ""
+        latest_snapshot = TurnSnapshot()
 
-        def on_snapshot(snapshot_text: str) -> None:
-            nonlocal last_update, latest_text
-            latest_text = snapshot_text
+        def on_snapshot(snapshot: TurnSnapshot) -> None:
+            nonlocal last_update, latest_snapshot
+            latest_snapshot = snapshot
             now = time.monotonic()
             if now - last_update < self.settings.update_interval_sec:
                 return
             last_update = now
             try:
-                session.update(snapshot_text)
+                running_footer = self._format_footer(
+                    usage=snapshot.usage if snapshot.usage.total_tokens is not None else None,
+                    elapsed_sec=now - started,
+                    status="running",
+                )
+                session.update(snapshot, footer_note=running_footer)
             except Exception:
                 self.log.exception("stream update failed")
 
@@ -247,18 +314,37 @@ class CodexFeishuBridge:
                 else:
                     raise
             usage = result.usage
-            if result.text:
-                latest_text = result.text
+            if result.answer_text or result.reasoning_text or result.tool_events:
+                latest_snapshot = TurnSnapshot(
+                    answer_text=result.answer_text,
+                    reasoning_text=result.reasoning_text,
+                    tool_events=result.tool_events,
+                    usage=result.usage,
+                    thread_id=result.thread_id,
+                )
             if result.thread_id and result.thread_id != previous_thread_id:
                 self.thread_store.set(session_key, result.thread_id)
+            self.log.info(
+                "stream completed: message_id=%s thread_id=%s text_len=%s",
+                msg.message_id,
+                result.thread_id,
+                len(result.answer_text or ""),
+            )
         except Exception as exc:
             ok = False
             self.log.exception("stream failed for message_id=%s", msg.message_id)
-            latest_text = f"❌ Error while generating response:\n\n```\n{exc}\n```"
+            latest_snapshot = TurnSnapshot(
+                answer_text=f"❌ Error while generating response:\n\n```\n{exc}\n```"
+            )
 
         elapsed = time.monotonic() - started
-        final_footer = self._format_footer(usage=usage, elapsed_sec=elapsed, ok=ok)
+        final_footer = self._format_footer(
+            usage=usage,
+            elapsed_sec=elapsed,
+            status="completed" if ok else "failed",
+        )
         try:
-            session.close(final_text=latest_text, footer_note=final_footer, ok=ok)
+            session.close(final_snapshot=latest_snapshot, footer_note=final_footer, ok=ok)
+            self.log.info("session closed: message_id=%s ok=%s", msg.message_id, ok)
         except Exception:
             self.log.exception("stream close failed")

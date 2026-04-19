@@ -4,15 +4,12 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${ROOT_DIR}"
 
-HOST="${HOST:-127.0.0.1}"
-PORT="${PORT:-18080}"
 NO_INSTALL="${NO_INSTALL:-0}"
-KEEP_SERVER="${KEEP_SERVER:-0}"
-SKIP_MOCK_EVENT="${SKIP_MOCK_EVENT:-0}"
-SERVER_LOG="${SERVER_LOG:-/tmp/codex-feishu-stream-bridge.local-test.log}"
+CHECK_ONLY="${CHECK_ONLY:-0}"
+RUN_IN_BACKGROUND="${RUN_IN_BACKGROUND:-0}"
+SERVER_LOG="${SERVER_LOG:-/tmp/codex-feishu-stream-bridge.longconn.log}"
 
 echo "[local-test] root=${ROOT_DIR}"
-echo "[local-test] host=${HOST} port=${PORT}"
 
 if [[ ! -d .venv ]]; then
   echo "[local-test] creating virtualenv..."
@@ -40,103 +37,66 @@ fi
 # Allow local startup without real credentials.
 export FEISHU_APP_ID="${FEISHU_APP_ID:-cli_local_test}"
 export FEISHU_APP_SECRET="${FEISHU_APP_SECRET:-sec_local_test}"
-export FEISHU_STREAM_MODE="${FEISHU_STREAM_MODE:-patch}"
+export FEISHU_STREAM_MODE="${FEISHU_STREAM_MODE:-cardkit}"
 export FEISHU_REPLY_IN_THREAD="${FEISHU_REPLY_IN_THREAD:-true}"
 export FEISHU_REQUIRE_MENTION="${FEISHU_REQUIRE_MENTION:-false}"
+export FEISHU_ACK_REACTION="${FEISHU_ACK_REACTION:-OK}"
 export CODEX_BIN="${CODEX_BIN:-codex}"
 export CODEX_WORKDIR="${CODEX_WORKDIR:-${ROOT_DIR}}"
 export LOG_LEVEL="${LOG_LEVEL:-INFO}"
 
+if [[ -z "${CODEX_HOME:-}" ]]; then
+  export CODEX_HOME="${ROOT_DIR}/.codex-home"
+fi
+
+if [[ ! -f "${CODEX_HOME}/auth.json" ]]; then
+  if [[ ! -f "${HOME}/.codex/auth.json" ]]; then
+    echo "[local-test] FAIL: missing ${HOME}/.codex/auth.json"
+    exit 1
+  fi
+  mkdir -p "${CODEX_HOME}/sessions"
+  cp -f "${HOME}/.codex/auth.json" "${CODEX_HOME}/auth.json"
+  if [[ -f "${HOME}/.codex/config.toml" ]]; then
+    cp -f "${HOME}/.codex/config.toml" "${CODEX_HOME}/config.toml"
+  fi
+  echo "[local-test] staged CODEX_HOME=${CODEX_HOME}"
+fi
+
 if command -v "${CODEX_BIN}" >/dev/null 2>&1; then
-  if ! "${CODEX_BIN}" login status >/dev/null 2>&1; then
-    echo "[local-test] WARN: codex login status not ok; mock event may not produce model output."
+  if ! CODEX_HOME="${CODEX_HOME}" "${CODEX_BIN}" login status >/dev/null 2>&1; then
+    echo "[local-test] FAIL: codex login status not ok with CODEX_HOME=${CODEX_HOME}"
+    exit 1
   fi
 else
-  echo "[local-test] WARN: ${CODEX_BIN} not found; mock event may fail asynchronously."
-fi
-
-echo "[local-test] starting server..."
-"${PYTHON_BIN}" -m uvicorn app.main:app --host "${HOST}" --port "${PORT}" >"${SERVER_LOG}" 2>&1 &
-SERVER_PID=$!
-
-cleanup() {
-  if [[ "${KEEP_SERVER}" == "1" ]]; then
-    echo "[local-test] KEEP_SERVER=1, server kept running (pid=${SERVER_PID})"
-    echo "[local-test] log: ${SERVER_LOG}"
-    return
-  fi
-  if kill -0 "${SERVER_PID}" >/dev/null 2>&1; then
-    kill "${SERVER_PID}" >/dev/null 2>&1 || true
-    wait "${SERVER_PID}" 2>/dev/null || true
-  fi
-}
-trap cleanup EXIT
-
-echo "[local-test] waiting for /health ..."
-for _ in $(seq 1 30); do
-  if curl -sS "http://${HOST}:${PORT}/health" >/dev/null 2>&1; then
-    break
-  fi
-  sleep 0.5
-done
-
-HEALTH_RESP="$(curl -sS "http://${HOST}:${PORT}/health")"
-echo "[local-test] /health => ${HEALTH_RESP}"
-if [[ "${HEALTH_RESP}" != *'"ok":true'* ]]; then
-  echo "[local-test] health check failed"
-  echo "[local-test] server log:"
-  tail -n 80 "${SERVER_LOG}" || true
+  echo "[local-test] FAIL: ${CODEX_BIN} not found"
   exit 1
 fi
 
-CHALLENGE_PAYLOAD='{"type":"url_verification","challenge":"local_test_challenge_123"}'
-CHALLENGE_RESP="$(curl -sS -X POST "http://${HOST}:${PORT}/webhook/feishu/events" \
-  -H 'Content-Type: application/json' \
-  -d "${CHALLENGE_PAYLOAD}")"
-echo "[local-test] challenge => ${CHALLENGE_RESP}"
-if [[ "${CHALLENGE_RESP}" != *'"challenge":"local_test_challenge_123"'* ]]; then
-  echo "[local-test] challenge response check failed"
-  echo "[local-test] server log:"
-  tail -n 80 "${SERVER_LOG}" || true
-  exit 1
-fi
+echo "[local-test] running unit tests..."
+PYTHONPATH="${ROOT_DIR}" "${PYTHON_BIN}" -m unittest tests.test_longconn_bridge -v
 
-if [[ "${SKIP_MOCK_EVENT}" == "1" ]]; then
-  echo "[local-test] skip mock event because SKIP_MOCK_EVENT=1"
-  echo "[local-test] PASS"
-  echo "[local-test] server log: ${SERVER_LOG}"
-  echo "[local-test] tip: set KEEP_SERVER=1 to keep server alive for manual testing."
+echo "[local-test] running syntax checks..."
+PYTHONPYCACHEPREFIX=/tmp/pycache python3 -m py_compile app/*.py
+
+if [[ "${CHECK_ONLY}" == "1" ]]; then
+  echo "[local-test] PASS: preflight checks completed"
   exit 0
 fi
 
-MOCK_EVENT='{
-  "header":{"event_type":"im.message.receive_v1"},
-  "event":{
-    "sender":{"sender_id":{"open_id":"ou_local_test_user"},"sender_type":"user"},
-    "message":{
-      "message_id":"om_local_test_001",
-      "chat_id":"oc_local_test_chat",
-      "chat_type":"p2p",
-      "message_type":"text",
-      "content":"{\"text\":\"请用一句话介绍这个桥接服务\"}",
-      "mentions":[]
-    }
-  }
-}'
-MOCK_RESP="$(curl -sS -X POST "http://${HOST}:${PORT}/webhook/feishu/events" \
-  -H 'Content-Type: application/json' \
-  -d "${MOCK_EVENT}")"
-echo "[local-test] mock event => ${MOCK_RESP}"
-if [[ "${MOCK_RESP}" != *'"code":0'* ]]; then
-  echo "[local-test] mock event callback failed"
-  echo "[local-test] server log:"
-  tail -n 120 "${SERVER_LOG}" || true
-  exit 1
+echo "[local-test] starting Feishu long-connection runner..."
+if [[ "${RUN_IN_BACKGROUND}" == "1" ]]; then
+  nohup env CODEX_HOME="${CODEX_HOME}" "${PYTHON_BIN}" -m app.longconn_main >"${SERVER_LOG}" 2>&1 </dev/null &
+  SERVER_PID=$!
+  sleep 2
+  if ! kill -0 "${SERVER_PID}" >/dev/null 2>&1; then
+    echo "[local-test] FAIL: background runner exited early"
+    tail -n 120 "${SERVER_LOG}" || true
+    exit 1
+  fi
+  echo "[local-test] background pid=${SERVER_PID}"
+  echo "[local-test] log=${SERVER_LOG}"
+  exit 0
 fi
 
-# Give async worker a short window to run and log.
-sleep 1
-
-echo "[local-test] PASS"
-echo "[local-test] server log: ${SERVER_LOG}"
-echo "[local-test] tip: set KEEP_SERVER=1 to keep server alive for manual testing."
+echo "[local-test] foreground log=${SERVER_LOG}"
+env CODEX_HOME="${CODEX_HOME}" "${PYTHON_BIN}" -m app.longconn_main 2>&1 | tee "${SERVER_LOG}"

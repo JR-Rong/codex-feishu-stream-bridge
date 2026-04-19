@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import threading
 import time
 import uuid
@@ -9,6 +10,7 @@ from typing import Any
 
 import requests
 
+from .codex_exec_stream import ToolEvent, TurnSnapshot
 from .config import Settings
 
 
@@ -28,14 +30,54 @@ def _truncate_summary(text: str, max_len: int = 50) -> str:
     return cleaned[: max_len - 3] + "..."
 
 
+def _format_tool_event(tool_event: ToolEvent) -> str:
+    status_map = {
+        "running": "运行中",
+        "completed": "已完成",
+        "failed": "失败",
+    }
+    pieces = [f"- `{tool_event.tool_name}` · {status_map.get(tool_event.status, tool_event.status)}"]
+    if tool_event.input_summary:
+        pieces.append(f"输入: {tool_event.input_summary}")
+    if tool_event.output_summary:
+        pieces.append(f"输出: {tool_event.output_summary}")
+    if tool_event.status == "failed":
+        if tool_event.input_detail and tool_event.input_detail != tool_event.input_summary:
+            pieces.append(f"参数: `{tool_event.input_detail}`")
+        if tool_event.error_text:
+            pieces.append(f"错误: `{tool_event.error_text}`")
+    return " · ".join(pieces)
+
+
+def _build_reasoning_panel(snapshot: TurnSnapshot) -> dict[str, Any]:
+    reasoning_text = snapshot.reasoning_text or "_暂未输出思考内容。_"
+    tool_lines = "\n".join(_format_tool_event(item) for item in snapshot.tool_events) or "_暂未调用工具。_"
+    return {
+        "tag": "collapsible_panel",
+        "expanded": False,
+        "header": {
+            "title": {"tag": "plain_text", "content": "💭思考中"},
+        },
+        "border": {"color": "grey", "corner_radius": "5px"},
+        "elements": [
+            {"tag": "markdown", "content": f"**Reasoning**\n{reasoning_text}"},
+            {"tag": "markdown", "content": f"**Tools**\n{tool_lines}"},
+        ],
+    }
+
+
 def build_card_content(
-    body_markdown: str,
+    snapshot: TurnSnapshot,
     *,
     header_title: str,
     header_template: str = "blue",
     footer_note: str | None = None,
+    ok: bool | None = None,
 ) -> dict[str, Any]:
-    elements: list[dict[str, Any]] = [{"tag": "markdown", "content": body_markdown or " "}]
+    elements: list[dict[str, Any]] = [
+        _build_reasoning_panel(snapshot),
+        {"tag": "markdown", "content": snapshot.answer_text or "⏳ Thinking..."},
+    ]
     if footer_note:
         elements.append({"tag": "hr"})
         elements.append({"tag": "markdown", "content": f"<font color='grey'>{footer_note}</font>"})
@@ -60,6 +102,7 @@ class FeishuAPI:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
         self.base_url = _resolve_api_base(settings.feishu_domain)
+        self.log = logging.getLogger("codex_feishu_bridge.feishu")
         self._token: FeishuToken | None = None
         self._token_lock = threading.Lock()
 
@@ -76,9 +119,26 @@ class FeishuAPI:
             json=json_body,
             timeout=self.settings.request_timeout_sec,
         )
-        resp.raise_for_status()
+        if not resp.ok:
+            body_preview = (resp.text or "")[:1000]
+            self.log.error(
+                "feishu http error: method=%s path=%s status=%s body=%s",
+                method,
+                path,
+                resp.status_code,
+                body_preview,
+            )
+            resp.raise_for_status()
         payload = resp.json()
         if payload.get("code", 0) != 0:
+            self.log.error(
+                "feishu api error: method=%s path=%s code=%s msg=%s payload=%s",
+                method,
+                path,
+                payload.get("code"),
+                payload.get("msg"),
+                json.dumps(payload, ensure_ascii=False)[:1000],
+            )
             raise RuntimeError(f"Feishu API failed {path}: code={payload.get('code')} msg={payload.get('msg')}")
         return payload
 
@@ -126,6 +186,31 @@ class FeishuAPI:
             },
         )
         return payload["data"]["message_id"]
+
+    def send_text_reply(
+        self,
+        *,
+        reply_to_message_id: str,
+        text: str,
+        reply_in_thread: bool = True,
+    ) -> str:
+        payload = self._request(
+            "POST",
+            f"/im/v1/messages/{reply_to_message_id}/reply",
+            json_body={
+                "msg_type": "text",
+                "content": json.dumps({"text": text}, ensure_ascii=False),
+                "reply_in_thread": reply_in_thread,
+            },
+        )
+        return payload["data"]["message_id"]
+
+    def add_message_reaction(self, *, message_id: str, emoji_type: str) -> dict[str, Any]:
+        return self._request(
+            "POST",
+            f"/im/v1/messages/{message_id}/reactions",
+            json_body={"reaction_type": {"emoji_type": emoji_type}},
+        )
 
     def send_or_reply_card(
         self,
@@ -254,10 +339,16 @@ class PatchStreamingSession:
 
     def start(self) -> None:
         card = build_card_content(
-            "⏳ Thinking...",
+            TurnSnapshot(answer_text=""),
             header_title=self.header_title,
             header_template="blue",
             footer_note=self.footer_note,
+        )
+        self.api.log.info(
+            "patch session start: reply_to_message_id=%s reply_in_thread=%s element_tags=%s",
+            self.reply_to_message_id,
+            self.reply_in_thread,
+            [element.get("tag") for element in (card.get("body") or {}).get("elements", [])],
         )
         self.message_id = self.api.send_or_reply_card(
             chat_id=self.chat_id,
@@ -265,26 +356,50 @@ class PatchStreamingSession:
             reply_to_message_id=self.reply_to_message_id,
             reply_in_thread=self.reply_in_thread,
         )
+        self.api.log.info("patch session started: message_id=%s", self.message_id)
 
-    def update(self, text: str) -> None:
+    def update(self, snapshot: TurnSnapshot, *, footer_note: str | None = None) -> None:
         if not self.message_id:
             return
+        if footer_note is not None:
+            self.footer_note = footer_note
         card = build_card_content(
-            text or "⏳ Thinking...",
+            snapshot,
             header_title=self.header_title,
             header_template="blue",
             footer_note=self.footer_note,
         )
+        self.api.log.info(
+            "patch session update: message_id=%s answer_len=%s reasoning_len=%s tool_count=%s",
+            self.message_id,
+            len(snapshot.answer_text or ""),
+            len(snapshot.reasoning_text or ""),
+            len(snapshot.tool_events),
+        )
         self.api.patch_card_message(message_id=self.message_id, card=card)
 
-    def close(self, *, final_text: str, footer_note: str, ok: bool) -> None:
+    def close(self, *, final_snapshot: TurnSnapshot, footer_note: str, ok: bool) -> None:
         if not self.message_id:
             return
         card = build_card_content(
-            final_text or ("⚠️ Empty response" if ok else "❌ Failed to generate response."),
+            TurnSnapshot(
+                answer_text=final_snapshot.answer_text or ("⚠️ Empty response" if ok else "❌ Failed to generate response."),
+                reasoning_text=final_snapshot.reasoning_text,
+                tool_events=final_snapshot.tool_events,
+                usage=final_snapshot.usage,
+                thread_id=final_snapshot.thread_id,
+            ),
             header_title=self.header_title,
             header_template="green" if ok else "red",
             footer_note=footer_note,
+        )
+        self.api.log.info(
+            "patch session close: message_id=%s ok=%s answer_len=%s reasoning_len=%s tool_count=%s",
+            self.message_id,
+            ok,
+            len(final_snapshot.answer_text or ""),
+            len(final_snapshot.reasoning_text or ""),
+            len(final_snapshot.tool_events),
         )
         self.api.patch_card_message(message_id=self.message_id, card=card)
 

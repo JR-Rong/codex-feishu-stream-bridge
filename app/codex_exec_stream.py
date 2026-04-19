@@ -1,10 +1,11 @@
 from __future__ import annotations
 
+import copy
 import json
 import os
 import subprocess
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from .config import Settings
@@ -15,13 +16,35 @@ class Usage:
     input_tokens: int | None = None
     output_tokens: int | None = None
     total_tokens: int | None = None
+    cached_input_tokens: int | None = None
 
 
 @dataclass
-class StreamResult:
-    text: str
-    usage: Usage
-    thread_id: str | None
+class ToolEvent:
+    item_id: str
+    tool_name: str
+    status: str
+    input_summary: str | None = None
+    output_summary: str | None = None
+    input_detail: str | None = None
+    output_detail: str | None = None
+    error_text: str | None = None
+
+
+@dataclass
+class TurnSnapshot:
+    answer_text: str = ""
+    reasoning_text: str = ""
+    tool_events: list[ToolEvent] = field(default_factory=list)
+    usage: Usage = field(default_factory=Usage)
+    thread_id: str | None = None
+
+
+@dataclass
+class StreamResult(TurnSnapshot):
+    @property
+    def text(self) -> str:
+        return self.answer_text
 
 
 def _merge_streaming_text(previous_text: str | None, next_text: str | None) -> str:
@@ -54,14 +77,142 @@ def _extract_text_from_item(item: dict[str, Any]) -> str:
     return ""
 
 
+def _stringify_content(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value.strip()
+    if isinstance(value, (int, float, bool)):
+        return str(value)
+    try:
+        return json.dumps(value, ensure_ascii=False, sort_keys=True)
+    except TypeError:
+        return str(value)
+
+
+def _summarize_text(text: str, limit: int = 80) -> str:
+    cleaned = " ".join((text or "").split())
+    if len(cleaned) <= limit:
+        return cleaned
+    return cleaned[: limit - 3] + "..."
+
+
+def _get_tool_name(item: dict[str, Any]) -> str:
+    for key in ("tool_name", "name", "tool", "call_name"):
+        value = str(item.get(key) or "").strip()
+        if value:
+            return value
+    return "unknown_tool"
+
+
+def _get_tool_arguments(item: dict[str, Any]) -> str:
+    for key in ("arguments", "args", "input", "payload"):
+        value = item.get(key)
+        if isinstance(value, dict):
+            for candidate_key in ("cmd", "command", "query", "path", "url"):
+                candidate = _stringify_content(value.get(candidate_key))
+                if candidate:
+                    return candidate
+        rendered = _stringify_content(value)
+        if rendered:
+            return rendered
+    return ""
+
+
+def _get_tool_output(item: dict[str, Any]) -> str:
+    for key in ("output", "content", "result", "text"):
+        rendered = _stringify_content(item.get(key))
+        if rendered:
+            return rendered
+    return ""
+
+
+def _find_tool_event(snapshot: TurnSnapshot, item_id: str) -> ToolEvent | None:
+    for event in snapshot.tool_events:
+        if event.item_id == item_id:
+            return event
+    return None
+
+
+def _upsert_tool_call(snapshot: TurnSnapshot, item: dict[str, Any], *, status: str) -> None:
+    item_id = str(item.get("id") or "").strip()
+    if not item_id:
+        return
+    arguments = _get_tool_arguments(item)
+    existing = _find_tool_event(snapshot, item_id)
+    if existing is None:
+        snapshot.tool_events.append(
+            ToolEvent(
+                item_id=item_id,
+                tool_name=_get_tool_name(item),
+                status=status,
+                input_summary=_summarize_text(arguments) if arguments else None,
+                input_detail=arguments or None,
+            )
+        )
+        return
+    existing.tool_name = existing.tool_name or _get_tool_name(item)
+    existing.status = status
+    if arguments:
+        existing.input_summary = _summarize_text(arguments)
+        existing.input_detail = arguments
+
+
+def _apply_tool_result(snapshot: TurnSnapshot, item: dict[str, Any]) -> None:
+    tool_call_id = str(item.get("tool_call_id") or item.get("call_id") or item.get("id") or "").strip()
+    if not tool_call_id:
+        return
+    existing = _find_tool_event(snapshot, tool_call_id)
+    if existing is None:
+        existing = ToolEvent(item_id=tool_call_id, tool_name=_get_tool_name(item), status="completed")
+        snapshot.tool_events.append(existing)
+    output = _get_tool_output(item)
+    existing.output_summary = _summarize_text(output) if output else existing.output_summary
+    existing.output_detail = output or existing.output_detail
+    is_error = bool(item.get("is_error") or item.get("error"))
+    existing.status = "failed" if is_error else "completed"
+    if is_error:
+        existing.error_text = output or existing.error_text
+
+
+def _update_snapshot_from_item(snapshot: TurnSnapshot, item: dict[str, Any], *, event_type: str) -> bool:
+    item_type = str(item.get("type", ""))
+    if item_type == "agent_message":
+        item_text = _extract_text_from_item(item)
+        if item_text:
+            snapshot.answer_text = _merge_streaming_text(snapshot.answer_text, item_text)
+            return True
+        return False
+    if item_type == "reasoning":
+        item_text = _extract_text_from_item(item)
+        if item_text:
+            snapshot.reasoning_text = _merge_streaming_text(snapshot.reasoning_text, item_text)
+            return True
+        return False
+    if item_type == "tool_call":
+        status = "running" if event_type != "item.completed" else "completed"
+        _upsert_tool_call(snapshot, item, status=status)
+        return True
+    if item_type in {"tool_result", "tool_output"}:
+        _apply_tool_result(snapshot, item)
+        return True
+    return False
+
+
 def _extract_usage_from_event(event: dict[str, Any]) -> Usage:
     usage_obj = event.get("usage") or (event.get("turn") or {}).get("usage") or {}
     input_tokens = usage_obj.get("input_tokens")
     output_tokens = usage_obj.get("output_tokens")
     total_tokens = usage_obj.get("total_tokens")
+    cached_input_tokens = usage_obj.get("cached_input_tokens")
     if total_tokens is None and input_tokens is not None and output_tokens is not None:
         total_tokens = int(input_tokens) + int(output_tokens)
-    return Usage(input_tokens=input_tokens, output_tokens=output_tokens, total_tokens=total_tokens)
+    return Usage(
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        total_tokens=total_tokens,
+        cached_input_tokens=cached_input_tokens,
+    )
 
 
 class CodexExecStreamer:
@@ -106,7 +257,7 @@ class CodexExecStreamer:
         self,
         *,
         prompt: str,
-        on_snapshot: Callable[[str], None],
+        on_snapshot: Callable[[Any], None],
         thread_id: str | None = None,
     ) -> StreamResult:
         cmd = self._build_command(prompt, thread_id)
@@ -136,9 +287,7 @@ class CodexExecStreamer:
         stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
         stderr_thread.start()
 
-        text = ""
-        usage = Usage()
-        resulting_thread_id = thread_id
+        snapshot = TurnSnapshot(thread_id=thread_id)
 
         try:
             if proc.stdout is None:
@@ -158,19 +307,17 @@ class CodexExecStreamer:
                 if event_type == "thread.started":
                     started_thread = str(event.get("thread_id") or "").strip()
                     if started_thread:
-                        resulting_thread_id = started_thread
+                        snapshot.thread_id = started_thread
                     continue
 
                 if event_type in {"item.started", "item.updated", "item.completed"}:
                     item = event.get("item") or {}
-                    item_text = _extract_text_from_item(item)
-                    if item_text:
-                        text = _merge_streaming_text(text, item_text)
-                        on_snapshot(text)
+                    if _update_snapshot_from_item(snapshot, item, event_type=event_type):
+                        on_snapshot(copy.deepcopy(snapshot))
                     continue
 
                 if event_type == "turn.completed":
-                    usage = _extract_usage_from_event(event)
+                    snapshot.usage = _extract_usage_from_event(event)
                     continue
 
                 if event_type in {"error", "turn.failed"}:
@@ -182,7 +329,13 @@ class CodexExecStreamer:
                 stderr_preview = "\n".join(stderr_lines[-20:])
                 raise RuntimeError(f"codex exec failed (rc={rc})\n{stderr_preview}")
 
-            return StreamResult(text=text, usage=usage, thread_id=resulting_thread_id)
+            return StreamResult(
+                answer_text=snapshot.answer_text,
+                reasoning_text=snapshot.reasoning_text,
+                tool_events=snapshot.tool_events,
+                usage=snapshot.usage,
+                thread_id=snapshot.thread_id,
+            )
         finally:
             if proc.poll() is None:
                 proc.kill()

@@ -27,6 +27,7 @@ class Settings:
     feishu_stream_mode: str
     feishu_reply_in_thread: bool
     feishu_require_mention: bool
+    feishu_ack_reaction: str
     codex_model: str | None
     codex_bin: str
     codex_workdir: str
@@ -47,7 +48,7 @@ def load_settings() -> Settings:
         raise RuntimeError("Missing FEISHU_APP_ID")
     if not feishu_app_secret:
         raise RuntimeError("Missing FEISHU_APP_SECRET")
-    stream_mode = os.getenv("FEISHU_STREAM_MODE", "cardkit").strip().lower()
+    stream_mode = os.getenv("FEISHU_STREAM_MODE", "patch").strip().lower()
     if stream_mode not in {"cardkit", "patch"}:
         raise RuntimeError("FEISHU_STREAM_MODE must be one of: cardkit, patch")
 
@@ -67,6 +68,7 @@ def load_settings() -> Settings:
         feishu_stream_mode=stream_mode,
         feishu_reply_in_thread=_bool_env("FEISHU_REPLY_IN_THREAD", True),
         feishu_require_mention=_bool_env("FEISHU_REQUIRE_MENTION", False),
+        feishu_ack_reaction=os.getenv("FEISHU_ACK_REACTION", "OK").strip() or "OK",
         codex_model=(os.getenv("CODEX_MODEL", "").strip() or None),
         codex_bin=os.getenv("CODEX_BIN", "codex").strip(),
         codex_workdir=codex_workdir,
@@ -74,7 +76,7 @@ def load_settings() -> Settings:
         codex_home=codex_home,
         codex_exec_extra_args=codex_exec_extra_args,
         codex_thread_store_file=codex_thread_store_file,
-        update_interval_sec=_float_env("STREAM_UPDATE_INTERVAL_SEC", 0.4),
+        update_interval_sec=_float_env("STREAM_UPDATE_INTERVAL_SEC", 0.1),
         request_timeout_sec=_float_env("REQUEST_TIMEOUT_SEC", 60.0),
         log_level=os.getenv("LOG_LEVEL", "INFO").strip().upper(),
     )
