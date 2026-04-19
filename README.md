@@ -8,6 +8,8 @@
 
 默认使用 OpenClaw 同款的 `CardKit` 流式卡片接口；失败时自动回退到 `message.patch` 模式。
 
+项目定位：它本质上是一个轻量的应用层 AI gateway，负责协议适配、会话编排、流式渲染与消息回传。
+
 ## 1) 调研结论（摘要）
 
 ### 1.1 cc-connect 如何做 Codex + 飞书通信
@@ -60,7 +62,8 @@
 ## 2) 本项目实现方案
 
 - Webhook：接收飞书 `im.message.receive_v1`
-- 模型调用：OpenAI Responses API（默认 `gpt-5.2-codex`）
+- 模型调用：本机 `codex exec --json`（复用 `codex login` 登录态）
+- 上下文续接：按会话维度持久化 `session_key -> thread_id`，后续消息使用 `codex exec resume <thread_id> ...`
 - 流式：
   - 默认 `cardkit` 模式（OpenClaw 风格）
   - 可选 `patch` 模式（cc-connect 风格）
@@ -73,7 +76,8 @@ app/
   main.py          # FastAPI entry
   bridge.py        # 事件解析 + 编排 + 节流更新
   feishu.py        # Feishu API 与流式卡片会话
-  openai_stream.py # Responses SSE 解析
+  codex_exec_stream.py # Codex CLI JSONL 事件流解析
+  thread_store.py  # session_key -> thread_id 持久化
   config.py        # 环境变量配置
 ```
 
@@ -85,6 +89,52 @@ source .venv/bin/activate
 pip install -r requirements.txt
 cp .env.example .env
 ```
+
+### 4.1 一键本地测试（推荐）
+
+```bash
+bash scripts/local-test.sh
+```
+
+脚本会自动：
+
+- 创建 `.venv`（如果不存在）
+- 安装依赖（可用 `NO_INSTALL=1` 跳过）
+- 启动服务
+- 执行 `/health` 检查
+- 执行 `url_verification challenge` 回包检查
+- 发送一条 mock `im.message.receive_v1` 事件
+
+常用参数：
+
+```bash
+# 保持服务不退出，便于你继续手工联调
+KEEP_SERVER=1 bash scripts/local-test.sh
+
+# 跳过依赖安装（依赖已装好时）
+NO_INSTALL=1 bash scripts/local-test.sh
+
+# 仅测服务可用性，不触发 Codex 异步调用
+SKIP_MOCK_EVENT=1 bash scripts/local-test.sh
+
+# 自定义端口
+PORT=8080 bash scripts/local-test.sh
+```
+
+说明：脚本会发送一条 mock 消息事件触发异步处理；是否真正能拿到模型回复取决于你本机 `codex login` 状态。
+
+### 4.2 一键全链路测试（本地 fake Feishu + 真实 Codex）
+
+```bash
+bash scripts/e2e-test.sh
+```
+
+该脚本会验证：
+
+- webhook callback（含 challenge）
+- CardKit 流式卡片创建/更新/关闭
+- footer note 更新
+- `thread_id` 持久化与同 chat 二次消息 `resume` 复用
 
 运行：
 
@@ -109,10 +159,13 @@ https://<your-domain>/webhook/feishu/events
 见 `.env.example`，重点：
 
 - `FEISHU_STREAM_MODE=cardkit|patch`
-- `CODEX_MODEL=gpt-5.2-codex`
+- `CODEX_MODEL`（可选；不填时使用 Codex 默认模型）
+- `CODEX_HOME`（可显式指定 Codex 登录态与 sessions 存储目录）
+- `CODEX_THREAD_STORE_FILE`（默认 `${CODEX_WORKDIR}/.codex-feishu-thread-store.json`）
 - `STREAM_UPDATE_INTERVAL_SEC=0.4`
 
 ## 6) 说明
 
 - `cardkit` 模式下，如果 CardKit 创建失败，会自动回退到 `patch` 模式。
+- `resume` 会话丢失时会自动清理映射并回退到新会话，避免整条消息失败。
 - 目前只处理文本类消息（`text/post`），媒体消息可后续扩展。

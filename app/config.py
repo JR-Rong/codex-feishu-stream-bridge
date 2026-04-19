@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import shlex
 from dataclasses import dataclass
 
 
@@ -26,9 +27,13 @@ class Settings:
     feishu_stream_mode: str
     feishu_reply_in_thread: bool
     feishu_require_mention: bool
-    openai_api_key: str
-    openai_base_url: str
-    codex_model: str
+    codex_model: str | None
+    codex_bin: str
+    codex_workdir: str
+    codex_profile: str | None
+    codex_home: str | None
+    codex_exec_extra_args: list[str]
+    codex_thread_store_file: str
     update_interval_sec: float
     request_timeout_sec: float
     log_level: str
@@ -37,18 +42,23 @@ class Settings:
 def load_settings() -> Settings:
     feishu_app_id = os.getenv("FEISHU_APP_ID", "").strip()
     feishu_app_secret = os.getenv("FEISHU_APP_SECRET", "").strip()
-    openai_api_key = os.getenv("OPENAI_API_KEY", "").strip()
 
     if not feishu_app_id:
         raise RuntimeError("Missing FEISHU_APP_ID")
     if not feishu_app_secret:
         raise RuntimeError("Missing FEISHU_APP_SECRET")
-    if not openai_api_key:
-        raise RuntimeError("Missing OPENAI_API_KEY")
-
     stream_mode = os.getenv("FEISHU_STREAM_MODE", "cardkit").strip().lower()
     if stream_mode not in {"cardkit", "patch"}:
         raise RuntimeError("FEISHU_STREAM_MODE must be one of: cardkit, patch")
+
+    codex_workdir = os.getenv("CODEX_WORKDIR", "").strip() or os.getcwd()
+    codex_profile = os.getenv("CODEX_PROFILE", "").strip() or None
+    codex_home = os.getenv("CODEX_HOME", "").strip() or None
+    codex_exec_extra_args = shlex.split(os.getenv("CODEX_EXEC_EXTRA_ARGS", ""))
+    codex_thread_store_file = (
+        os.getenv("CODEX_THREAD_STORE_FILE", "").strip()
+        or os.path.join(codex_workdir, ".codex-feishu-thread-store.json")
+    )
 
     return Settings(
         feishu_app_id=feishu_app_id,
@@ -57,9 +67,13 @@ def load_settings() -> Settings:
         feishu_stream_mode=stream_mode,
         feishu_reply_in_thread=_bool_env("FEISHU_REPLY_IN_THREAD", True),
         feishu_require_mention=_bool_env("FEISHU_REQUIRE_MENTION", False),
-        openai_api_key=openai_api_key,
-        openai_base_url=os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1").rstrip("/"),
-        codex_model=os.getenv("CODEX_MODEL", "gpt-5.2-codex").strip(),
+        codex_model=(os.getenv("CODEX_MODEL", "").strip() or None),
+        codex_bin=os.getenv("CODEX_BIN", "codex").strip(),
+        codex_workdir=codex_workdir,
+        codex_profile=codex_profile,
+        codex_home=codex_home,
+        codex_exec_extra_args=codex_exec_extra_args,
+        codex_thread_store_file=codex_thread_store_file,
         update_interval_sec=_float_env("STREAM_UPDATE_INTERVAL_SEC", 0.4),
         request_timeout_sec=_float_env("REQUEST_TIMEOUT_SEC", 60.0),
         log_level=os.getenv("LOG_LEVEL", "INFO").strip().upper(),

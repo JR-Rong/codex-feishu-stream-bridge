@@ -8,9 +8,10 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
 
+from .codex_exec_stream import CodexExecStreamer, Usage
 from .config import Settings
 from .feishu import CardKitStreamingSession, FeishuAPI, PatchStreamingSession
-from .openai_stream import OpenAIResponsesStreamer, Usage
+from .thread_store import ThreadStore
 
 
 @dataclass
@@ -23,6 +24,7 @@ class IncomingMessage:
     sender_open_id: str
     sender_type: str
     mentioned: bool
+    root_id: str | None
 
 
 class CodexFeishuBridge:
@@ -30,7 +32,8 @@ class CodexFeishuBridge:
         self.settings = settings
         self.log = logging.getLogger("codex_feishu_bridge")
         self.feishu = FeishuAPI(settings)
-        self.streamer = OpenAIResponsesStreamer(settings)
+        self.streamer = CodexExecStreamer(settings)
+        self.thread_store = ThreadStore(settings.codex_thread_store_file)
         self._recent_message_ids: dict[str, float] = {}
         self._recent_lock = threading.Lock()
 
@@ -97,6 +100,8 @@ class CodexFeishuBridge:
             return None
 
         mentioned = bool(message.get("mentions"))
+        root_id_raw = str(message.get("root_id") or "").strip()
+        root_id = root_id_raw or None
         return IncomingMessage(
             message_id=message_id,
             chat_id=chat_id,
@@ -106,6 +111,7 @@ class CodexFeishuBridge:
             sender_open_id=sender_open_id,
             sender_type=sender_type,
             mentioned=mentioned,
+            root_id=root_id,
         )
 
     @staticmethod
@@ -130,8 +136,8 @@ class CodexFeishuBridge:
         now_text = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
         parts = [
             "Agent: Codex Bridge",
-            f"Model: {self.settings.codex_model}",
-            "Provider: OpenAI",
+            f"Model: {self.settings.codex_model or 'default'}",
+            "Provider: Codex CLI",
             f"Latency: {elapsed_sec:.1f}s",
         ]
         if usage and usage.total_tokens is not None:
@@ -142,9 +148,30 @@ class CodexFeishuBridge:
         parts.append(now_text)
         return " | ".join(parts)
 
+    @staticmethod
+    def _session_key_for_message(msg: IncomingMessage) -> str:
+        if msg.chat_type == "p2p":
+            return f"p2p:{msg.chat_id}"
+        if msg.root_id:
+            return f"group-thread:{msg.chat_id}:{msg.root_id}"
+        return f"group-chat:{msg.chat_id}"
+
+    @staticmethod
+    def _is_resume_session_missing_error(exc: Exception) -> bool:
+        text = str(exc).lower()
+        markers = [
+            "session not found",
+            "no session found",
+            "could not find session",
+            "unknown session",
+        ]
+        return any(marker in text for marker in markers)
+
     def _process_message(self, msg: IncomingMessage) -> None:
         started = time.monotonic()
         initial_footer = self._format_footer(usage=None, elapsed_sec=0.0, ok=True)
+        session_key = self._session_key_for_message(msg)
+        previous_thread_id = self.thread_store.get(session_key)
 
         session: PatchStreamingSession | CardKitStreamingSession
         if self.settings.feishu_stream_mode == "cardkit":
@@ -198,9 +225,32 @@ class CodexFeishuBridge:
         usage: Usage | None = None
         ok = True
         try:
-            final_text, usage = self.streamer.stream_text(prompt=msg.text, on_snapshot=on_snapshot)
-            if final_text:
-                latest_text = final_text
+            try:
+                result = self.streamer.stream_text(
+                    prompt=msg.text,
+                    on_snapshot=on_snapshot,
+                    thread_id=previous_thread_id,
+                )
+            except Exception as exc:
+                if previous_thread_id and self._is_resume_session_missing_error(exc):
+                    self.log.warning(
+                        "stale codex session, fallback to new session: session_key=%s thread_id=%s",
+                        session_key,
+                        previous_thread_id,
+                    )
+                    self.thread_store.delete(session_key)
+                    result = self.streamer.stream_text(
+                        prompt=msg.text,
+                        on_snapshot=on_snapshot,
+                        thread_id=None,
+                    )
+                else:
+                    raise
+            usage = result.usage
+            if result.text:
+                latest_text = result.text
+            if result.thread_id and result.thread_id != previous_thread_id:
+                self.thread_store.set(session_key, result.thread_id)
         except Exception as exc:
             ok = False
             self.log.exception("stream failed for message_id=%s", msg.message_id)
