@@ -49,14 +49,14 @@ def _format_tool_event(tool_event: ToolEvent) -> str:
     return " · ".join(pieces)
 
 
-def _build_reasoning_panel(snapshot: TurnSnapshot) -> dict[str, Any]:
+def _build_reasoning_panel(snapshot: TurnSnapshot, *, done: bool = False) -> dict[str, Any]:
     reasoning_text = snapshot.reasoning_text or "_暂未输出思考内容。_"
     tool_lines = "\n".join(_format_tool_event(item) for item in snapshot.tool_events) or "_暂未调用工具。_"
     return {
         "tag": "collapsible_panel",
         "expanded": False,
         "header": {
-            "title": {"tag": "plain_text", "content": "💭思考中"},
+            "title": {"tag": "plain_text", "content": "💭思考完了" if done else "💭思考中"},
         },
         "border": {"color": "grey", "corner_radius": "5px"},
         "elements": [
@@ -74,8 +74,9 @@ def build_card_content(
     footer_note: str | None = None,
     ok: bool | None = None,
 ) -> dict[str, Any]:
+    reasoning_element = _build_reasoning_panel(snapshot, done=ok is not None)
     elements: list[dict[str, Any]] = [
-        _build_reasoning_panel(snapshot),
+        reasoning_element,
         {"tag": "markdown", "content": snapshot.answer_text or "⏳ Thinking..."},
     ]
     if footer_note:
@@ -392,6 +393,7 @@ class PatchStreamingSession:
             header_title=self.header_title,
             header_template="green" if ok else "red",
             footer_note=footer_note,
+            ok=ok,
         )
         self.api.log.info(
             "patch session close: message_id=%s ok=%s answer_len=%s reasoning_len=%s tool_count=%s",

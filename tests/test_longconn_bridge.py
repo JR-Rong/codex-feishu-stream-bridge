@@ -1,16 +1,21 @@
 from __future__ import annotations
 
 import json
+import os
+import tempfile
+import threading
+import time
 import unittest
 from unittest.mock import Mock
 from unittest.mock import patch
 
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 
 from app.bridge import CodexFeishuBridge, IncomingMessage
-from app.codex_exec_stream import CodexExecStreamer, ToolEvent, TurnSnapshot, Usage
+from app.codex_exec_stream import CodexExecStreamer, ToolEvent, TurnSnapshot, Usage, watch_rollout_transcript
 from app.config import Settings, load_settings
-from app.feishu import build_card_content
+from app.feishu import PatchStreamingSession, build_card_content
 
 
 def make_settings() -> Settings:
@@ -58,9 +63,37 @@ class _FakeStdStream:
             yield line
 
 
+class _ScheduledFakeStdStream:
+    def __init__(self, events: list[tuple[str, float, callable | None]]) -> None:
+        self._events = events
+
+    def __iter__(self):
+        for line, delay_sec, callback in self._events:
+            yield f"{line}\n"
+            if callback is not None:
+                callback()
+            if delay_sec > 0:
+                time.sleep(delay_sec)
+
+
 class _FakeProcess:
     def __init__(self, lines: list[str]) -> None:
         self.stdout = _FakeStdStream([f"{line}\n" for line in lines])
+        self.stderr = _FakeStdStream([])
+
+    def wait(self, timeout: float | None = None) -> int:
+        return 0
+
+    def poll(self) -> int:
+        return 0
+
+    def kill(self) -> None:
+        return None
+
+
+class _ScheduledFakeProcess:
+    def __init__(self, events: list[tuple[str, float, callable | None]]) -> None:
+        self.stdout = _ScheduledFakeStdStream(events)
         self.stderr = _FakeStdStream([])
 
     def wait(self, timeout: float | None = None) -> int:
@@ -271,6 +304,42 @@ class SlashCommandTests(unittest.TestCase):
         session_instance.start.assert_called_once_with()
         bridge.feishu.send_text_reply.assert_not_called()
 
+    def test_process_message_refreshes_footer_periodically_while_stream_runs(self) -> None:
+        bridge = CodexFeishuBridge(make_settings())
+        bridge.feishu = Mock()
+        bridge.footer_refresh_sec = 0.01
+        update_calls: list[str | None] = []
+
+        class _FakeSession:
+            def __init__(self, **kwargs) -> None:
+                self.kwargs = kwargs
+
+            def start(self) -> None:
+                return None
+
+            def update(self, snapshot: TurnSnapshot, *, footer_note: str | None = None) -> None:
+                update_calls.append(footer_note)
+
+            def close(self, *, final_snapshot: TurnSnapshot, footer_note: str, ok: bool) -> None:
+                return None
+
+        def fake_stream_text(*, prompt: str, on_snapshot, thread_id: str | None = None) -> TurnSnapshot:
+            on_snapshot(TurnSnapshot(answer_text="partial"))
+            time.sleep(0.03)
+            return TurnSnapshot(
+                answer_text="done",
+                usage=Usage(input_tokens=10, output_tokens=2, total_tokens=12),
+                thread_id="thread_new",
+            )
+
+        bridge.streamer = Mock()
+        bridge.streamer.stream_text.side_effect = fake_stream_text
+
+        with patch("app.bridge.PatchStreamingSession", _FakeSession):
+            bridge._process_message(make_message("hello"))
+
+        self.assertGreaterEqual(len(update_calls), 2)
+
 
 class StreamParserTests(unittest.TestCase):
     def test_stream_text_separates_answer_reasoning_and_tools(self) -> None:
@@ -363,9 +432,289 @@ class StreamParserTests(unittest.TestCase):
         self.assertIn("permission denied", result.tool_events[0].error_text or "")
         self.assertIn("bad", result.tool_events[0].input_detail or "")
 
+    def test_stream_text_uses_commentary_and_response_items_for_reasoning_and_tools(self) -> None:
+        streamer = CodexExecStreamer(make_settings())
+        lines = [
+            json.dumps({"type": "thread.started", "thread_id": "thread_123"}),
+            json.dumps(
+                {
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "agent_message",
+                        "message": "Inspecting repo structure",
+                        "phase": "commentary",
+                    },
+                }
+            ),
+            json.dumps(
+                {
+                    "type": "response_item",
+                    "payload": {
+                        "type": "function_call",
+                        "call_id": "call_1",
+                        "name": "exec_command",
+                        "arguments": "{\"cmd\":\"pwd\"}",
+                    },
+                }
+            ),
+            json.dumps(
+                {
+                    "type": "response_item",
+                    "payload": {
+                        "type": "function_call_output",
+                        "call_id": "call_1",
+                        "output": "/tmp/workspace",
+                    },
+                }
+            ),
+            json.dumps(
+                {
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "agent_message",
+                        "message": "final answer",
+                        "phase": "final_answer",
+                    },
+                }
+            ),
+            json.dumps({"type": "turn.completed", "usage": {"input_tokens": 10, "output_tokens": 5}}),
+        ]
+
+        with patch("app.codex_exec_stream.subprocess.Popen", return_value=_FakeProcess(lines)):
+            result = streamer.stream_text(
+                prompt="hello",
+                thread_id=None,
+                on_snapshot=lambda snapshot: None,
+            )
+
+        self.assertEqual(result.answer_text, "final answer")
+        self.assertEqual(result.reasoning_text, "Inspecting repo structure")
+        self.assertEqual(result.thread_id, "thread_123")
+        self.assertEqual(len(result.tool_events), 1)
+        self.assertEqual(result.tool_events[0].tool_name, "exec_command")
+        self.assertEqual(result.tool_events[0].status, "completed")
+        self.assertEqual(result.tool_events[0].input_summary, "pwd")
+        self.assertEqual(result.tool_events[0].output_summary, "/tmp/workspace")
+
+    def test_stream_text_captures_web_search_calls_as_tool_events(self) -> None:
+        streamer = CodexExecStreamer(make_settings())
+        lines = [
+            json.dumps(
+                {
+                    "type": "response_item",
+                    "payload": {
+                        "type": "web_search_call",
+                        "status": "completed",
+                        "action": {
+                            "type": "search",
+                            "query": "weather: Beijing, China",
+                            "queries": ["weather: Beijing, China"],
+                        },
+                    },
+                }
+            ),
+            json.dumps({"type": "turn.completed", "usage": {"input_tokens": 3, "output_tokens": 1}}),
+        ]
+
+        with patch("app.codex_exec_stream.subprocess.Popen", return_value=_FakeProcess(lines)):
+            result = streamer.stream_text(
+                prompt="hello",
+                thread_id=None,
+                on_snapshot=lambda snapshot: None,
+            )
+
+        self.assertEqual(len(result.tool_events), 1)
+        self.assertEqual(result.tool_events[0].tool_name, "web_search")
+        self.assertEqual(result.tool_events[0].status, "completed")
+        self.assertEqual(result.tool_events[0].input_summary, "weather: Beijing, China")
+
+    def test_stream_text_captures_legacy_stdout_web_search_items(self) -> None:
+        streamer = CodexExecStreamer(make_settings())
+        lines = [
+            json.dumps(
+                {
+                    "type": "item.started",
+                    "item": {
+                        "id": "item_0",
+                        "type": "web_search",
+                        "query": "",
+                        "action": {"type": "other"},
+                    },
+                }
+            ),
+            json.dumps(
+                {
+                    "type": "item.completed",
+                    "item": {
+                        "id": "item_0",
+                        "type": "web_search",
+                        "query": "weather: Beijing, China",
+                        "action": {
+                            "type": "search",
+                            "query": "weather: Beijing, China",
+                            "queries": ["weather: Beijing, China"],
+                        },
+                    },
+                }
+            ),
+            json.dumps({"type": "turn.completed", "usage": {"input_tokens": 3, "output_tokens": 1}}),
+        ]
+
+        with patch("app.codex_exec_stream.subprocess.Popen", return_value=_FakeProcess(lines)):
+            result = streamer.stream_text(
+                prompt="hello",
+                thread_id=None,
+                on_snapshot=lambda snapshot: None,
+            )
+
+        self.assertEqual(len(result.tool_events), 1)
+        self.assertEqual(result.tool_events[0].tool_name, "web_search")
+        self.assertEqual(result.tool_events[0].status, "completed")
+        self.assertEqual(result.tool_events[0].input_summary, "weather: Beijing, China")
+
+    def test_stream_text_captures_web_search_open_page_calls(self) -> None:
+        streamer = CodexExecStreamer(make_settings())
+        lines = [
+            json.dumps(
+                {
+                    "type": "response_item",
+                    "payload": {
+                        "type": "web_search_call",
+                        "status": "completed",
+                        "action": {
+                            "type": "search",
+                            "query": "weather: Beijing",
+                        },
+                    },
+                }
+            ),
+            json.dumps(
+                {
+                    "type": "response_item",
+                    "payload": {
+                        "type": "web_search_call",
+                        "status": "completed",
+                        "action": {
+                            "type": "open_page",
+                            "url": "https://www.timeanddate.com/weather/%402034754/ext",
+                        },
+                    },
+                }
+            ),
+            json.dumps({"type": "turn.completed", "usage": {"input_tokens": 3, "output_tokens": 1}}),
+        ]
+
+        with patch("app.codex_exec_stream.subprocess.Popen", return_value=_FakeProcess(lines)):
+            result = streamer.stream_text(
+                prompt="hello",
+                thread_id=None,
+                on_snapshot=lambda snapshot: None,
+            )
+
+        self.assertEqual(len(result.tool_events), 2)
+        self.assertEqual(result.tool_events[0].tool_name, "web_search")
+        self.assertEqual(result.tool_events[0].input_summary, "weather: Beijing")
+        self.assertEqual(result.tool_events[1].tool_name, "open_page")
+        self.assertEqual(
+            result.tool_events[1].input_summary,
+            "https://www.timeanddate.com/weather/%402034754/ext",
+        )
+
+    def test_stream_text_updates_usage_from_token_count_events(self) -> None:
+        streamer = CodexExecStreamer(make_settings())
+        lines = [
+            json.dumps(
+                {
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "token_count",
+                        "info": {
+                            "total_token_usage": {
+                                "input_tokens": 22559,
+                                "cached_input_tokens": 18816,
+                                "output_tokens": 346,
+                                "total_tokens": 22905,
+                            }
+                        },
+                    },
+                }
+            ),
+            json.dumps({"type": "event_msg", "payload": {"type": "agent_message", "message": "done", "phase": "final_answer"}}),
+        ]
+
+        snapshots: list[TurnSnapshot] = []
+        with patch("app.codex_exec_stream.subprocess.Popen", return_value=_FakeProcess(lines)):
+            result = streamer.stream_text(
+                prompt="hello",
+                thread_id=None,
+                on_snapshot=lambda snapshot: snapshots.append(snapshot),
+            )
+
+        self.assertEqual(result.usage.input_tokens, 22559)
+        self.assertEqual(result.usage.cached_input_tokens, 18816)
+        self.assertEqual(result.usage.output_tokens, 346)
+        self.assertEqual(result.usage.total_tokens, 22905)
+        self.assertTrue(any(snapshot.usage.total_tokens == 22905 for snapshot in snapshots))
+
+    def test_stream_text_reads_commentary_from_rollout_transcript(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sessions_dir = os.path.join(tmpdir, "sessions", "2026", "04", "19")
+            os.makedirs(sessions_dir, exist_ok=True)
+            rollout_path = os.path.join(
+                sessions_dir,
+                "rollout-2026-04-19T14-22-32-thread_123.jsonl",
+            )
+            with open(rollout_path, "w", encoding="utf-8") as handle:
+                handle.write(
+                    json.dumps(
+                        {
+                            "type": "session_meta",
+                            "payload": {"id": "thread_123", "cwd": "/tmp"},
+                        },
+                        ensure_ascii=False,
+                    )
+                    + "\n"
+                )
+
+            settings = replace(make_settings(), codex_home=tmpdir)
+            streamer = CodexExecStreamer(settings)
+
+            def append_transcript() -> None:
+                with open(rollout_path, "a", encoding="utf-8") as handle:
+                    handle.write(
+                        json.dumps(
+                            {
+                                "type": "event_msg",
+                                "payload": {
+                                    "type": "agent_message",
+                                    "phase": "commentary",
+                                    "message": "Inspecting weather sources",
+                                },
+                            },
+                            ensure_ascii=False,
+                        )
+                        + "\n"
+                    )
+
+            events = [
+                (json.dumps({"type": "thread.started", "thread_id": "thread_123"}), 0.2, append_transcript),
+                (json.dumps({"type": "item.completed", "item": {"id": "item_0", "type": "agent_message", "text": "final"}}), 0.0, None),
+                (json.dumps({"type": "turn.completed", "usage": {"input_tokens": 1, "output_tokens": 1}}), 0.0, None),
+            ]
+
+            with patch("app.codex_exec_stream.subprocess.Popen", return_value=_ScheduledFakeProcess(events)):
+                result = streamer.stream_text(
+                    prompt="hello",
+                    thread_id=None,
+                    on_snapshot=lambda snapshot: None,
+                )
+
+        self.assertEqual(result.reasoning_text, "Inspecting weather sources")
+        self.assertEqual(result.answer_text, "final")
+
 
 class CardRendererTests(unittest.TestCase):
-    def test_build_card_content_renders_reasoning_foldout(self) -> None:
+    def test_build_card_content_keeps_collapsible_reasoning_panel_while_running(self) -> None:
         snapshot = TurnSnapshot(
             answer_text="final answer",
             reasoning_text="Inspecting files",
@@ -384,17 +733,27 @@ class CardRendererTests(unittest.TestCase):
             snapshot=snapshot,
             header_title="Codex Stream",
             footer_note="line 1\nline 2",
-            ok=True,
         )
 
         elements = card["body"]["elements"]
         self.assertEqual(elements[0]["tag"], "collapsible_panel")
         self.assertEqual(elements[1]["tag"], "markdown")
         self.assertEqual(elements[0]["header"]["title"]["content"], "💭思考中")
-        self.assertFalse(elements[0]["expanded"])
-        panel_elements = elements[0]["elements"]
-        self.assertIn("Reasoning", panel_elements[0]["content"])
-        self.assertIn("Tools", panel_elements[1]["content"])
+        self.assertIn("Reasoning", elements[0]["elements"][0]["content"])
+        self.assertIn("Tools", elements[0]["elements"][1]["content"])
+
+    def test_build_card_content_marks_reasoning_done_in_final_card(self) -> None:
+        snapshot = TurnSnapshot(answer_text="final answer", reasoning_text="done")
+
+        card = build_card_content(
+            snapshot=snapshot,
+            header_title="Codex Stream",
+            footer_note="line 1\nline 2",
+            ok=True,
+        )
+
+        elements = card["body"]["elements"]
+        self.assertEqual(elements[0]["header"]["title"]["content"], "💭思考完了")
 
     def test_footer_uses_markdown_component_without_note_tag(self) -> None:
         snapshot = TurnSnapshot(answer_text="ok")
@@ -410,6 +769,140 @@ class CardRendererTests(unittest.TestCase):
         self.assertEqual(footer["tag"], "markdown")
         self.assertIn("grey", footer["content"])
         self.assertNotIn("note", [element["tag"] for element in card["body"]["elements"]])
+
+
+class PatchStreamingSessionTests(unittest.TestCase):
+    def test_close_marks_reasoning_done_in_final_card(self) -> None:
+        api = Mock()
+        session = PatchStreamingSession(
+            api=api,
+            chat_id="oc_test_chat",
+            reply_to_message_id="om_test_msg",
+            reply_in_thread=False,
+            header_title="Codex Stream",
+            footer_note="footer",
+        )
+        session.message_id = "om_reply"
+
+        session.close(
+            final_snapshot=TurnSnapshot(answer_text="answer", reasoning_text="reasoning"),
+            footer_note="footer",
+            ok=True,
+        )
+
+        card = api.patch_card_message.call_args.kwargs["card"]
+        self.assertEqual(card["body"]["elements"][0]["tag"], "collapsible_panel")
+        self.assertEqual(card["body"]["elements"][0]["header"]["title"]["content"], "💭思考完了")
+
+
+class RolloutTranscriptWatcherTests(unittest.TestCase):
+    def test_watch_rollout_transcript_emits_commentary_tool_and_usage(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sessions_dir = os.path.join(tmpdir, "sessions", "2026", "04", "19")
+            os.makedirs(sessions_dir, exist_ok=True)
+            rollout_path = os.path.join(
+                sessions_dir,
+                "rollout-2026-04-19T14-22-32-thread_watch.jsonl",
+            )
+            with open(rollout_path, "w", encoding="utf-8") as handle:
+                handle.write(
+                    json.dumps(
+                        {
+                            "type": "session_meta",
+                            "payload": {"id": "thread_watch", "cwd": "/tmp"},
+                        },
+                        ensure_ascii=False,
+                    )
+                    + "\n"
+                )
+
+            snapshot = TurnSnapshot(thread_id="thread_watch")
+            lock = threading.Lock()
+            stop_event = threading.Event()
+            snapshots: list[TurnSnapshot] = []
+
+            watcher = threading.Thread(
+                target=watch_rollout_transcript,
+                kwargs={
+                    "codex_home": tmpdir,
+                    "thread_id": "thread_watch",
+                    "snapshot": snapshot,
+                    "snapshot_lock": lock,
+                    "on_snapshot": lambda next_snapshot: snapshots.append(next_snapshot),
+                    "stop_event": stop_event,
+                    "start_from_end": False,
+                    "poll_interval_sec": 0.01,
+                },
+                daemon=True,
+            )
+            watcher.start()
+            time.sleep(0.05)
+
+            with open(rollout_path, "a", encoding="utf-8") as handle:
+                handle.write(
+                    json.dumps(
+                        {
+                            "type": "event_msg",
+                            "payload": {
+                                "type": "agent_message",
+                                "phase": "commentary",
+                                "message": "Inspecting sources",
+                            },
+                        },
+                        ensure_ascii=False,
+                    )
+                    + "\n"
+                )
+                handle.write(
+                    json.dumps(
+                        {
+                            "type": "response_item",
+                            "payload": {
+                                "type": "web_search_call",
+                                "status": "completed",
+                                "action": {
+                                    "type": "open_page",
+                                    "url": "https://example.com/weather",
+                                },
+                            },
+                        },
+                        ensure_ascii=False,
+                    )
+                    + "\n"
+                )
+                handle.write(
+                    json.dumps(
+                        {
+                            "type": "event_msg",
+                            "payload": {
+                                "type": "token_count",
+                                "info": {
+                                    "total_token_usage": {
+                                        "input_tokens": 10,
+                                        "cached_input_tokens": 3,
+                                        "output_tokens": 2,
+                                        "total_tokens": 12,
+                                    }
+                                },
+                            },
+                        },
+                        ensure_ascii=False,
+                    )
+                    + "\n"
+                )
+                handle.flush()
+
+            deadline = time.time() + 1.0
+            while time.time() < deadline and not snapshots:
+                time.sleep(0.02)
+
+            stop_event.set()
+            watcher.join(timeout=1.0)
+
+        self.assertTrue(snapshots)
+        self.assertEqual(snapshots[-1].reasoning_text, "Inspecting sources")
+        self.assertEqual(snapshots[-1].tool_events[0].tool_name, "open_page")
+        self.assertEqual(snapshots[-1].usage.total_tokens, 12)
 
 
 class LongConnHelpersTests(unittest.TestCase):

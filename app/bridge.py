@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import threading
@@ -76,6 +77,7 @@ class CodexFeishuBridge:
         self.thread_store = ThreadStore(settings.codex_thread_store_file)
         self._recent_message_ids: dict[str, float] = {}
         self._recent_lock = threading.Lock()
+        self.footer_refresh_sec = 1.0
 
     def _is_duplicate(self, message_id: str) -> bool:
         now = time.time()
@@ -448,21 +450,42 @@ class CodexFeishuBridge:
 
         last_update = 0.0
         latest_snapshot = TurnSnapshot()
+        state_lock = threading.Lock()
+        session_update_lock = threading.Lock()
+        stop_refresh = threading.Event()
 
-        def on_snapshot(snapshot: TurnSnapshot) -> None:
-            nonlocal last_update, latest_snapshot
-            latest_snapshot = snapshot
+        def emit_running_update(snapshot: TurnSnapshot, *, min_interval_sec: float) -> None:
+            nonlocal last_update
             now = time.monotonic()
-            if now - last_update < self.settings.update_interval_sec:
-                return
-            last_update = now
-            try:
+            with session_update_lock:
+                if now - last_update < min_interval_sec:
+                    return
                 running_footer = self._format_footer(
                     usage=snapshot.usage if snapshot.usage.total_tokens is not None else None,
                     elapsed_sec=now - started,
                     status="running",
                 )
                 session.update(snapshot, footer_note=running_footer)
+                last_update = now
+
+        def periodic_footer_refresh() -> None:
+            while not stop_refresh.wait(self.footer_refresh_sec):
+                with state_lock:
+                    snapshot = copy.deepcopy(latest_snapshot)
+                try:
+                    emit_running_update(snapshot, min_interval_sec=self.footer_refresh_sec)
+                except Exception:
+                    self.log.exception("periodic footer refresh failed")
+
+        refresh_thread = threading.Thread(target=periodic_footer_refresh, daemon=True)
+        refresh_thread.start()
+
+        def on_snapshot(snapshot: TurnSnapshot) -> None:
+            nonlocal latest_snapshot
+            with state_lock:
+                latest_snapshot = copy.deepcopy(snapshot)
+            try:
+                emit_running_update(snapshot, min_interval_sec=self.settings.update_interval_sec)
             except Exception:
                 self.log.exception("stream update failed")
 
@@ -492,13 +515,14 @@ class CodexFeishuBridge:
                     raise
             usage = result.usage
             if result.answer_text or result.reasoning_text or result.tool_events:
-                latest_snapshot = TurnSnapshot(
-                    answer_text=result.answer_text,
-                    reasoning_text=result.reasoning_text,
-                    tool_events=result.tool_events,
-                    usage=result.usage,
-                    thread_id=result.thread_id,
-                )
+                with state_lock:
+                    latest_snapshot = TurnSnapshot(
+                        answer_text=result.answer_text,
+                        reasoning_text=result.reasoning_text,
+                        tool_events=result.tool_events,
+                        usage=result.usage,
+                        thread_id=result.thread_id,
+                    )
             if result.thread_id and result.thread_id != previous_thread_id:
                 self.thread_store.set(session_key, result.thread_id)
             self.log.info(
@@ -510,18 +534,24 @@ class CodexFeishuBridge:
         except Exception as exc:
             ok = False
             self.log.exception("stream failed for message_id=%s", msg.message_id)
-            latest_snapshot = TurnSnapshot(
-                answer_text=f"❌ Error while generating response:\n\n```\n{exc}\n```"
-            )
+            with state_lock:
+                latest_snapshot = TurnSnapshot(
+                    answer_text=f"❌ Error while generating response:\n\n```\n{exc}\n```"
+                )
+        finally:
+            stop_refresh.set()
+            refresh_thread.join(timeout=1.0)
 
         elapsed = time.monotonic() - started
+        with state_lock:
+            final_snapshot = copy.deepcopy(latest_snapshot)
         final_footer = self._format_footer(
             usage=usage,
             elapsed_sec=elapsed,
             status="completed" if ok else "failed",
         )
         try:
-            session.close(final_snapshot=latest_snapshot, footer_note=final_footer, ok=ok)
+            session.close(final_snapshot=final_snapshot, footer_note=final_footer, ok=ok)
             self.log.info("session closed: message_id=%s ok=%s", msg.message_id, ok)
         except Exception:
             self.log.exception("stream close failed")

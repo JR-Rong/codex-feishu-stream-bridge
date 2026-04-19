@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import copy
+import glob
 import json
 import os
 import subprocess
 import threading
+import time
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
@@ -108,6 +110,15 @@ def _get_tool_name(item: dict[str, Any]) -> str:
 def _get_tool_arguments(item: dict[str, Any]) -> str:
     for key in ("arguments", "args", "input", "payload"):
         value = item.get(key)
+        if isinstance(value, str):
+            stripped = value.strip()
+            if stripped.startswith("{") and stripped.endswith("}"):
+                try:
+                    parsed_value = json.loads(stripped)
+                except json.JSONDecodeError:
+                    parsed_value = None
+                if isinstance(parsed_value, dict):
+                    value = parsed_value
         if isinstance(value, dict):
             for candidate_key in ("cmd", "command", "query", "path", "url"):
                 candidate = _stringify_content(value.get(candidate_key))
@@ -127,6 +138,49 @@ def _get_tool_output(item: dict[str, Any]) -> str:
     return ""
 
 
+def _tool_status_is_error(status: str | None, *, exit_code: int | None = None) -> bool:
+    normalized = (status or "").strip().lower()
+    if exit_code is not None:
+        return exit_code != 0
+    return normalized in {"failed", "error", "cancelled", "canceled"}
+
+
+def _extract_legacy_tool_name(item: dict[str, Any]) -> str:
+    item_type = str(item.get("type") or "").strip()
+    if item_type == "command_execution":
+        return "exec_command"
+    if item_type == "function_call":
+        return _get_tool_name(item)
+    if item_type == "web_search":
+        action = item.get("action") if isinstance(item.get("action"), dict) else {}
+        action_type = str(action.get("type") or "search").strip() or "search"
+        if action_type in {"search", "other"}:
+            return "web_search"
+        return action_type
+    return item_type or _get_tool_name(item)
+
+
+def _extract_legacy_tool_input(item: dict[str, Any], tool_name: str) -> str:
+    if tool_name == "exec_command":
+        return _stringify_content(item.get("command"))
+    action = item.get("action") if isinstance(item.get("action"), dict) else {}
+    if tool_name in {"web_search", "open_page", "find_in_page"}:
+        queries = action.get("queries")
+        if isinstance(queries, list) and queries:
+            rendered = _stringify_content(queries[0])
+            if rendered:
+                return rendered
+        for key in ("query", "url", "pattern"):
+            rendered = _stringify_content(action.get(key))
+            if rendered:
+                return rendered
+    return _get_tool_arguments(item)
+
+
+def _legacy_tool_item_id(item: dict[str, Any], tool_name: str, tool_input: str) -> str:
+    return str(item.get("id") or item.get("call_id") or "").strip()
+
+
 def _find_tool_event(snapshot: TurnSnapshot, item_id: str) -> ToolEvent | None:
     for event in snapshot.tool_events:
         if event.item_id == item_id:
@@ -134,12 +188,26 @@ def _find_tool_event(snapshot: TurnSnapshot, item_id: str) -> ToolEvent | None:
     return None
 
 
+def _find_tool_event_by_identity(snapshot: TurnSnapshot, tool_name: str, arguments: str) -> ToolEvent | None:
+    if not tool_name or not arguments:
+        return None
+    expected_summary = _summarize_text(arguments)
+    for event in snapshot.tool_events:
+        if event.tool_name != tool_name:
+            continue
+        if event.input_detail == arguments or event.input_summary == expected_summary:
+            return event
+    return None
+
+
 def _upsert_tool_call(snapshot: TurnSnapshot, item: dict[str, Any], *, status: str) -> None:
-    item_id = str(item.get("id") or "").strip()
+    item_id = str(item.get("id") or item.get("call_id") or "").strip()
     if not item_id:
         return
     arguments = _get_tool_arguments(item)
     existing = _find_tool_event(snapshot, item_id)
+    if existing is None:
+        existing = _find_tool_event_by_identity(snapshot, _get_tool_name(item), arguments)
     if existing is None:
         snapshot.tool_events.append(
             ToolEvent(
@@ -175,6 +243,38 @@ def _apply_tool_result(snapshot: TurnSnapshot, item: dict[str, Any]) -> None:
         existing.error_text = output or existing.error_text
 
 
+def _apply_legacy_tool_event(snapshot: TurnSnapshot, item: dict[str, Any], *, event_type: str) -> bool:
+    tool_name = _extract_legacy_tool_name(item)
+    tool_input = _extract_legacy_tool_input(item, tool_name)
+    item_id = _legacy_tool_item_id(item, tool_name, tool_input)
+    if not item_id:
+        return False
+
+    synthetic_call = {
+        "call_id": item_id,
+        "name": tool_name,
+        "arguments": {"query": tool_input} if tool_input else {},
+    }
+    if event_type != "item.completed":
+        _upsert_tool_call(snapshot, synthetic_call, status="running")
+        return True
+
+    exit_code_raw = item.get("exit_code")
+    exit_code = int(exit_code_raw) if isinstance(exit_code_raw, (int, float)) else None
+    status = str(item.get("status") or "").strip() or "completed"
+    _upsert_tool_call(snapshot, synthetic_call, status="failed" if _tool_status_is_error(status, exit_code=exit_code) else "completed")
+    _apply_tool_result(
+        snapshot,
+        {
+            "tool_call_id": item_id,
+            "name": tool_name,
+            "output": _get_tool_output(item),
+            "is_error": _tool_status_is_error(status, exit_code=exit_code),
+        },
+    )
+    return True
+
+
 def _update_snapshot_from_item(snapshot: TurnSnapshot, item: dict[str, Any], *, event_type: str) -> bool:
     item_type = str(item.get("type", ""))
     if item_type == "agent_message":
@@ -196,6 +296,90 @@ def _update_snapshot_from_item(snapshot: TurnSnapshot, item: dict[str, Any], *, 
     if item_type in {"tool_result", "tool_output"}:
         _apply_tool_result(snapshot, item)
         return True
+    if item_type in {"command_execution", "function_call", "web_search", "open_page", "find_in_page"}:
+        return _apply_legacy_tool_event(snapshot, item, event_type=event_type)
+    return False
+
+
+def _merge_snapshot_text(snapshot: TurnSnapshot, *, text: str, phase: str) -> bool:
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return False
+    if phase == "commentary":
+        snapshot.reasoning_text = _merge_streaming_text(snapshot.reasoning_text, cleaned)
+        return True
+    if phase == "final_answer":
+        snapshot.answer_text = _merge_streaming_text(snapshot.answer_text, cleaned)
+        return True
+    return False
+
+
+def _extract_output_text_blocks(content: Any) -> str:
+    if not isinstance(content, list):
+        return ""
+    parts: list[str] = []
+    for block in content:
+        if not isinstance(block, dict):
+            continue
+        if str(block.get("type") or "") not in {"output_text", "input_text"}:
+            continue
+        text = str(block.get("text") or "").strip()
+        if text:
+            parts.append(text)
+    return "\n".join(parts).strip()
+
+
+def _update_snapshot_from_event(snapshot: TurnSnapshot, event: dict[str, Any]) -> bool:
+    event_type = str(event.get("type") or "")
+
+    if event_type == "event_msg":
+        payload = event.get("payload") or {}
+        if str(payload.get("type") or "") == "agent_message":
+            return _merge_snapshot_text(
+                snapshot,
+                text=str(payload.get("message") or ""),
+                phase=str(payload.get("phase") or ""),
+            )
+        return False
+
+    if event_type != "response_item":
+        return False
+
+    payload = event.get("payload") or {}
+    payload_type = str(payload.get("type") or "")
+    if payload_type == "message":
+        return _merge_snapshot_text(
+            snapshot,
+            text=_extract_output_text_blocks(payload.get("content")),
+            phase=str(payload.get("phase") or ""),
+        )
+    if payload_type == "web_search_call":
+        action = payload.get("action") if isinstance(payload.get("action"), dict) else {}
+        action_type = str(action.get("type") or "search").strip() or "search"
+        summary = _stringify_content(action.get("query"))
+        if not summary:
+            queries = action.get("queries")
+            if isinstance(queries, list) and queries:
+                summary = _stringify_content(queries[0])
+        if not summary:
+            summary = _stringify_content(action.get("url"))
+        tool_name = "web_search" if action_type == "search" else action_type
+        _upsert_tool_call(
+            snapshot,
+            {
+                "call_id": str(payload.get("id") or payload.get("call_id") or f"{tool_name}:{summary}"),
+                "name": tool_name,
+                "arguments": {"query": summary} if summary else {},
+            },
+            status=str(payload.get("status") or "running"),
+        )
+        return True
+    if payload_type == "function_call":
+        _upsert_tool_call(snapshot, payload, status="running")
+        return True
+    if payload_type == "function_call_output":
+        _apply_tool_result(snapshot, payload)
+        return True
     return False
 
 
@@ -213,6 +397,101 @@ def _extract_usage_from_event(event: dict[str, Any]) -> Usage:
         total_tokens=total_tokens,
         cached_input_tokens=cached_input_tokens,
     )
+
+
+def _extract_usage_from_token_count_event(event: dict[str, Any]) -> Usage | None:
+    payload = event.get("payload") if isinstance(event.get("payload"), dict) else {}
+    if str(payload.get("type") or "") != "token_count":
+        return None
+    info = payload.get("info") if isinstance(payload.get("info"), dict) else {}
+    usage_obj = info.get("total_token_usage") if isinstance(info.get("total_token_usage"), dict) else {}
+    if not usage_obj:
+        return None
+    return Usage(
+        input_tokens=usage_obj.get("input_tokens"),
+        output_tokens=usage_obj.get("output_tokens"),
+        total_tokens=usage_obj.get("total_tokens"),
+        cached_input_tokens=usage_obj.get("cached_input_tokens"),
+    )
+
+
+def _find_rollout_transcript(codex_home: str, thread_id: str) -> str | None:
+    if not codex_home or not thread_id:
+        return None
+    pattern = os.path.join(codex_home, "sessions", "*", "*", "*", f"rollout-*{thread_id}.jsonl")
+    matches = glob.glob(pattern)
+    if not matches:
+        return None
+    matches.sort(key=lambda path: os.path.getmtime(path), reverse=True)
+    return matches[0]
+
+
+def watch_rollout_transcript(
+    *,
+    codex_home: str,
+    thread_id: str,
+    snapshot: TurnSnapshot,
+    snapshot_lock: threading.Lock,
+    on_snapshot: Callable[[TurnSnapshot], None],
+    stop_event: threading.Event,
+    start_from_end: bool,
+    poll_interval_sec: float = 0.05,
+) -> None:
+    rollout_path: str | None = None
+    offset = 0
+    initialized = False
+
+    while not stop_event.is_set():
+        if not rollout_path:
+            rollout_path = _find_rollout_transcript(codex_home, thread_id)
+            if not rollout_path:
+                stop_event.wait(poll_interval_sec)
+                continue
+
+        try:
+            with open(rollout_path, "r", encoding="utf-8", errors="replace") as handle:
+                if not initialized:
+                    if start_from_end:
+                        handle.seek(0, os.SEEK_END)
+                        offset = handle.tell()
+                    initialized = True
+                else:
+                    handle.seek(offset)
+
+                while not stop_event.is_set():
+                    line = handle.readline()
+                    if not line:
+                        offset = handle.tell()
+                        break
+                    offset = handle.tell()
+                    try:
+                        event = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+
+                    changed = False
+                    next_snapshot: TurnSnapshot | None = None
+                    with snapshot_lock:
+                        if _update_snapshot_from_event(snapshot, event):
+                            changed = True
+                        else:
+                            token_usage = _extract_usage_from_token_count_event(event)
+                            if token_usage is not None:
+                                snapshot.usage = token_usage
+                                changed = True
+                        if changed:
+                            next_snapshot = copy.deepcopy(snapshot)
+                    if next_snapshot is not None:
+                        on_snapshot(next_snapshot)
+        except FileNotFoundError:
+            rollout_path = None
+            initialized = False
+            offset = 0
+        except OSError:
+            stop_event.wait(poll_interval_sec)
+            continue
+
+        stop_event.wait(poll_interval_sec)
 
 
 class CodexExecStreamer:
@@ -288,6 +567,34 @@ class CodexExecStreamer:
         stderr_thread.start()
 
         snapshot = TurnSnapshot(thread_id=thread_id)
+        snapshot_lock = threading.Lock()
+        rollout_stop = threading.Event()
+        rollout_thread: threading.Thread | None = None
+
+        def _emit_snapshot() -> None:
+            on_snapshot(copy.deepcopy(snapshot))
+
+        def _start_rollout_watcher(*, active_thread_id: str, start_from_end: bool) -> None:
+            nonlocal rollout_thread
+            if rollout_thread is not None or not self.settings.codex_home or not active_thread_id:
+                return
+            rollout_thread = threading.Thread(
+                target=watch_rollout_transcript,
+                kwargs={
+                    "codex_home": self.settings.codex_home,
+                    "thread_id": active_thread_id,
+                    "snapshot": snapshot,
+                    "snapshot_lock": snapshot_lock,
+                    "on_snapshot": on_snapshot,
+                    "stop_event": rollout_stop,
+                    "start_from_end": start_from_end,
+                },
+                daemon=True,
+            )
+            rollout_thread.start()
+
+        if thread_id:
+            _start_rollout_watcher(active_thread_id=thread_id, start_from_end=True)
 
         try:
             if proc.stdout is None:
@@ -307,17 +614,44 @@ class CodexExecStreamer:
                 if event_type == "thread.started":
                     started_thread = str(event.get("thread_id") or "").strip()
                     if started_thread:
-                        snapshot.thread_id = started_thread
+                        with snapshot_lock:
+                            snapshot.thread_id = started_thread
+                        _start_rollout_watcher(active_thread_id=started_thread, start_from_end=False)
                     continue
 
                 if event_type in {"item.started", "item.updated", "item.completed"}:
                     item = event.get("item") or {}
-                    if _update_snapshot_from_item(snapshot, item, event_type=event_type):
-                        on_snapshot(copy.deepcopy(snapshot))
+                    with snapshot_lock:
+                        changed = _update_snapshot_from_item(snapshot, item, event_type=event_type)
+                        if changed:
+                            next_snapshot = copy.deepcopy(snapshot)
+                        else:
+                            next_snapshot = None
+                    if next_snapshot is not None:
+                        on_snapshot(next_snapshot)
+                    continue
+
+                with snapshot_lock:
+                    changed = _update_snapshot_from_event(snapshot, event)
+                    if changed:
+                        next_snapshot = copy.deepcopy(snapshot)
+                    else:
+                        next_snapshot = None
+                if next_snapshot is not None:
+                    on_snapshot(next_snapshot)
+                    continue
+
+                token_usage = _extract_usage_from_token_count_event(event)
+                if token_usage is not None:
+                    with snapshot_lock:
+                        snapshot.usage = token_usage
+                        next_snapshot = copy.deepcopy(snapshot)
+                    on_snapshot(next_snapshot)
                     continue
 
                 if event_type == "turn.completed":
-                    snapshot.usage = _extract_usage_from_event(event)
+                    with snapshot_lock:
+                        snapshot.usage = _extract_usage_from_event(event)
                     continue
 
                 if event_type in {"error", "turn.failed"}:
@@ -329,13 +663,19 @@ class CodexExecStreamer:
                 stderr_preview = "\n".join(stderr_lines[-20:])
                 raise RuntimeError(f"codex exec failed (rc={rc})\n{stderr_preview}")
 
-            return StreamResult(
-                answer_text=snapshot.answer_text,
-                reasoning_text=snapshot.reasoning_text,
-                tool_events=snapshot.tool_events,
-                usage=snapshot.usage,
-                thread_id=snapshot.thread_id,
-            )
+            with snapshot_lock:
+                result = StreamResult(
+                    answer_text=snapshot.answer_text,
+                    reasoning_text=snapshot.reasoning_text,
+                    tool_events=copy.deepcopy(snapshot.tool_events),
+                    usage=copy.deepcopy(snapshot.usage),
+                    thread_id=snapshot.thread_id,
+                )
+
+            return result
         finally:
+            rollout_stop.set()
+            if rollout_thread is not None:
+                rollout_thread.join(timeout=1.0)
             if proc.poll() is None:
                 proc.kill()
