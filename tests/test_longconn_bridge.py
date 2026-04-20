@@ -162,6 +162,48 @@ class BridgeAckTests(unittest.TestCase):
             "↑ 0 ↓ 0 · 缓存 0/0 (0%) · 上下文 0/1.0m (0%)",
         )
 
+    def test_format_footer_uses_model_and_context_from_usage(self) -> None:
+        bridge = CodexFeishuBridge(make_settings())
+        usage = Usage(
+            input_tokens=180000,
+            output_tokens=500,
+            total_tokens=180500,
+            cached_input_tokens=0,
+            model="gpt-5.3-codex",
+            context_window=258400,
+        )
+
+        with patch("app.bridge.datetime") as mocked_datetime:
+            mocked_datetime.now.return_value = datetime(
+                2026, 4, 19, 18, 0, 0, tzinfo=timezone(timedelta(hours=8))
+            )
+            footer = bridge._format_footer(usage=usage, elapsed_sec=98.0, status="completed")
+
+        self.assertEqual(
+            footer,
+            "已完成 · 耗时 1m 38s · gpt5.3codex · 2026-04-19 18:00:00\n"
+            "↑ 180.0k ↓ 500 · 缓存 0/180.0k (0%) · 上下文 180.0k/258.4k (70%)",
+        )
+
+    def test_format_footer_context_does_not_exceed_max_percent(self) -> None:
+        bridge = CodexFeishuBridge(make_settings())
+        usage = Usage(
+            input_tokens=1_600_000,
+            output_tokens=5000,
+            total_tokens=1_605_000,
+            cached_input_tokens=1_400_000,
+            model="gpt5.4",
+            context_window=1_000_000,
+        )
+
+        with patch("app.bridge.datetime") as mocked_datetime:
+            mocked_datetime.now.return_value = datetime(
+                2026, 4, 19, 23, 25, 19, tzinfo=timezone(timedelta(hours=8))
+            )
+            footer = bridge._format_footer(usage=usage, elapsed_sec=100.0, status="completed")
+
+        self.assertIn("上下文 1.6m/1.6m (100%)", footer)
+
 
 class ConfigTests(unittest.TestCase):
     def test_load_settings_defaults_to_100ms_stream_updates(self) -> None:
@@ -655,6 +697,49 @@ class StreamParserTests(unittest.TestCase):
         self.assertEqual(result.usage.output_tokens, 346)
         self.assertEqual(result.usage.total_tokens, 22905)
         self.assertTrue(any(snapshot.usage.total_tokens == 22905 for snapshot in snapshots))
+
+    def test_stream_text_infers_model_and_context_window_from_events(self) -> None:
+        streamer = CodexExecStreamer(make_settings())
+        lines = [
+            json.dumps({"type": "turn_context", "payload": {"model": "gpt-5.3-codex", "model_context_window": 258400}}),
+            json.dumps(
+                {
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "token_count",
+                        "info": {
+                            "last_token_usage": {
+                                "input_tokens": 180000,
+                                "cached_input_tokens": 120000,
+                                "output_tokens": 500,
+                                "total_tokens": 180500,
+                            },
+                            "total_token_usage": {
+                                "input_tokens": 300,
+                                "cached_input_tokens": 200,
+                                "output_tokens": 5,
+                                "total_tokens": 305,
+                            },
+                            "model_context_window": 258400,
+                            "model": "gpt-5.3-codex",
+                        },
+                    },
+                }
+            ),
+            json.dumps({"type": "event_msg", "payload": {"type": "agent_message", "message": "done", "phase": "final_answer"}}),
+            json.dumps({"type": "turn.completed", "usage": {"input_tokens": 300, "output_tokens": 5}}),
+        ]
+
+        with patch("app.codex_exec_stream.subprocess.Popen", return_value=_FakeProcess(lines)):
+            result = streamer.stream_text(
+                prompt="hello",
+                thread_id=None,
+                on_snapshot=lambda snapshot: None,
+            )
+
+        self.assertEqual(result.usage.model, "gpt-5.3-codex")
+        self.assertEqual(result.usage.context_window, 258400)
+        self.assertEqual(result.usage.input_tokens, 300)
 
     def test_stream_text_reads_commentary_from_rollout_transcript(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:

@@ -19,6 +19,8 @@ class Usage:
     output_tokens: int | None = None
     total_tokens: int | None = None
     cached_input_tokens: int | None = None
+    model: str | None = None
+    context_window: int | None = None
 
 
 @dataclass
@@ -90,6 +92,69 @@ def _stringify_content(value: Any) -> str:
         return json.dumps(value, ensure_ascii=False, sort_keys=True)
     except TypeError:
         return str(value)
+
+
+def _coerce_int(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value)
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not stripped:
+            return None
+        try:
+            return int(stripped)
+        except ValueError:
+            try:
+                return int(float(stripped))
+            except ValueError:
+                return None
+    return None
+
+
+def _coerce_model(value: Any) -> str | None:
+    text = str(value or "").strip()
+    return text or None
+
+
+def _parse_int_from_dict(payload: Any, keys: tuple[str, ...]) -> int | None:
+    if not isinstance(payload, dict):
+        return None
+    for key in keys:
+        value = _coerce_int(payload.get(key))
+        if value is not None:
+            return value
+    return None
+
+
+def _parse_model_from_dict(payload: Any, keys: tuple[str, ...]) -> str | None:
+    if not isinstance(payload, dict):
+        return None
+    for key in keys:
+        value = _coerce_model(payload.get(key))
+        if value is not None:
+            return value
+    return None
+
+
+def _merge_usage(current: Usage, update: Usage) -> Usage:
+    merged = copy.copy(current)
+    for key, value in (
+        ("input_tokens", update.input_tokens),
+        ("output_tokens", update.output_tokens),
+        ("total_tokens", update.total_tokens),
+        ("cached_input_tokens", update.cached_input_tokens),
+        ("model", update.model),
+        ("context_window", update.context_window),
+    ):
+        if value is not None:
+            setattr(merged, key, value)
+    if merged.total_tokens is None and merged.input_tokens is not None and merged.output_tokens is not None:
+        merged.total_tokens = merged.input_tokens + merged.output_tokens
+    return merged
 
 
 def _summarize_text(text: str, limit: int = 80) -> str:
@@ -383,35 +448,84 @@ def _update_snapshot_from_event(snapshot: TurnSnapshot, event: dict[str, Any]) -
     return False
 
 
-def _extract_usage_from_event(event: dict[str, Any]) -> Usage:
-    usage_obj = event.get("usage") or (event.get("turn") or {}).get("usage") or {}
-    input_tokens = usage_obj.get("input_tokens")
-    output_tokens = usage_obj.get("output_tokens")
-    total_tokens = usage_obj.get("total_tokens")
-    cached_input_tokens = usage_obj.get("cached_input_tokens")
+def _extract_usage_from_event(event: dict[str, Any]) -> Usage | None:
+    model: str | None = None
+    context_window: int | None = None
+    usage_obj: dict[str, Any] = {}
+    model_context_keys = ("model_context_window", "context_window", "max_context_tokens", "max_tokens", "model_max_tokens")
+    model_keys = ("model", "model_name", "provider_model")
+
+    top_level_payload = event.get("payload") if isinstance(event.get("payload"), dict) else None
+    event_type = str(event.get("type") or "")
+    event_turn = event.get("turn") if isinstance(event.get("turn"), dict) else None
+    if top_level_payload is not None:
+        model = _parse_model_from_dict(top_level_payload, model_keys) or model
+        context_window = (
+            _parse_int_from_dict(top_level_payload, model_context_keys)
+            or context_window
+        )
+        payload_type = str(top_level_payload.get("type") or "")
+        if payload_type == "task_started":
+            context_window = _parse_int_from_dict(top_level_payload, model_context_keys) or context_window
+        if payload_type == "token_count":
+            info = top_level_payload.get("info") if isinstance(top_level_payload.get("info"), dict) else {}
+            candidate = info.get("last_token_usage") if isinstance(info.get("last_token_usage"), dict) else None
+            if isinstance(candidate, dict):
+                usage_obj = candidate
+            elif isinstance(info.get("total_token_usage"), dict):
+                usage_obj = info.get("total_token_usage") or {}
+            context_window = _parse_int_from_dict(info, model_context_keys) or context_window
+            model = _parse_model_from_dict(info, model_keys) or model
+
+    if event_type == "turn_context":
+        if top_level_payload is not None:
+            model = _parse_model_from_dict(top_level_payload, model_keys) or model
+            context_window = _parse_int_from_dict(top_level_payload, model_context_keys) or context_window
+
+    if not usage_obj and event_turn and isinstance(event_turn.get("usage"), dict):
+        usage_obj = event_turn.get("usage") or {}
+    if not usage_obj and isinstance(event.get("usage"), dict):
+        usage_obj = event.get("usage") or {}
+    if not usage_obj and top_level_payload and isinstance(top_level_payload.get("usage"), dict):
+        usage_obj = top_level_payload.get("usage") or {}
+
+    if not usage_obj and event_type == "token_count":
+        # support token_count as top-level event type
+        direct_payload = top_level_payload if isinstance(top_level_payload, dict) else {}
+        direct_info = direct_payload.get("info") if isinstance(direct_payload.get("info"), dict) else {}
+        if isinstance(direct_info.get("last_token_usage"), dict):
+            usage_obj = direct_info.get("last_token_usage") or {}
+        elif isinstance(direct_info.get("total_token_usage"), dict):
+            usage_obj = direct_info.get("total_token_usage") or {}
+        context_window = _parse_int_from_dict(direct_info, model_context_keys) or context_window
+        model = _parse_model_from_dict(direct_info, model_keys) or model
+
+    if not usage_obj:
+        model = model or _parse_model_from_dict(event, model_keys)
+        context_window = (
+            context_window
+            or _parse_int_from_dict(event, model_context_keys)
+            or _parse_int_from_dict(top_level_payload, model_context_keys)
+        )
+        if model is None and context_window is None:
+            return None
+        return Usage(model=model, context_window=context_window)
+
+    input_tokens = _coerce_int(usage_obj.get("input_tokens"))
+    output_tokens = _coerce_int(usage_obj.get("output_tokens"))
+    total_tokens = _coerce_int(usage_obj.get("total_tokens"))
+    cached_input_tokens = _coerce_int(usage_obj.get("cached_input_tokens"))
+
     if total_tokens is None and input_tokens is not None and output_tokens is not None:
-        total_tokens = int(input_tokens) + int(output_tokens)
+        total_tokens = input_tokens + output_tokens
+
     return Usage(
         input_tokens=input_tokens,
         output_tokens=output_tokens,
         total_tokens=total_tokens,
         cached_input_tokens=cached_input_tokens,
-    )
-
-
-def _extract_usage_from_token_count_event(event: dict[str, Any]) -> Usage | None:
-    payload = event.get("payload") if isinstance(event.get("payload"), dict) else {}
-    if str(payload.get("type") or "") != "token_count":
-        return None
-    info = payload.get("info") if isinstance(payload.get("info"), dict) else {}
-    usage_obj = info.get("total_token_usage") if isinstance(info.get("total_token_usage"), dict) else {}
-    if not usage_obj:
-        return None
-    return Usage(
-        input_tokens=usage_obj.get("input_tokens"),
-        output_tokens=usage_obj.get("output_tokens"),
-        total_tokens=usage_obj.get("total_tokens"),
-        cached_input_tokens=usage_obj.get("cached_input_tokens"),
+        model=model,
+        context_window=context_window,
     )
 
 
@@ -474,11 +588,10 @@ def watch_rollout_transcript(
                     with snapshot_lock:
                         if _update_snapshot_from_event(snapshot, event):
                             changed = True
-                        else:
-                            token_usage = _extract_usage_from_token_count_event(event)
-                            if token_usage is not None:
-                                snapshot.usage = token_usage
-                                changed = True
+                        usage_update = _extract_usage_from_event(event)
+                        if usage_update is not None:
+                            snapshot.usage = _merge_usage(snapshot.usage, usage_update)
+                            changed = True
                         if changed:
                             next_snapshot = copy.deepcopy(snapshot)
                     if next_snapshot is not None:
@@ -641,17 +754,15 @@ class CodexExecStreamer:
                     on_snapshot(next_snapshot)
                     continue
 
-                token_usage = _extract_usage_from_token_count_event(event)
-                if token_usage is not None:
+                usage_update = _extract_usage_from_event(event)
+                if usage_update is not None:
                     with snapshot_lock:
-                        snapshot.usage = token_usage
+                        snapshot.usage = _merge_usage(snapshot.usage, usage_update)
                         next_snapshot = copy.deepcopy(snapshot)
                     on_snapshot(next_snapshot)
                     continue
 
                 if event_type == "turn.completed":
-                    with snapshot_lock:
-                        snapshot.usage = _extract_usage_from_event(event)
                     continue
 
                 if event_type in {"error", "turn.failed"}:

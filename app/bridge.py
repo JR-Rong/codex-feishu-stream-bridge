@@ -221,12 +221,18 @@ class CodexFeishuBridge:
             "failed": "失败",
         }
         status_text = status_map.get(status, "未完成")
-        model_name = self._format_model_name(self.settings.codex_model)
+        model_name = self._format_model_name((usage.model if usage else None) or self.settings.codex_model)
 
         input_tokens = usage.input_tokens if usage else None
         output_tokens = usage.output_tokens if usage else None
         cached_input_tokens = usage.cached_input_tokens if usage else None
-        context_window = 1_000_000
+        context_window = usage.context_window if usage else None
+        if context_window is None:
+            context_window = 1_000_000
+        if input_tokens is not None and context_window is not None and input_tokens > context_window:
+            context_window = input_tokens
+        if cached_input_tokens is not None and cached_input_tokens > (input_tokens or 0):
+            cached_input_tokens = input_tokens
 
         first_line = f"{status_text} · 耗时 {self._format_duration(elapsed_sec)} · {model_name} · {now_text}"
         second_line = (
@@ -417,6 +423,7 @@ class CodexFeishuBridge:
         except Exception:
             self.log.exception("ack reply failed for message_id=%s", msg.message_id)
 
+        initial_footer = self._format_footer(usage=None, elapsed_sec=0.0, status="running")
         command = self._parse_slash_command(msg.text)
         if command is not None:
             try:
@@ -424,8 +431,6 @@ class CodexFeishuBridge:
             except Exception:
                 self.log.exception("slash command failed for message_id=%s", msg.message_id)
             return
-
-        initial_footer = self._format_footer(usage=None, elapsed_sec=0.0, status="running")
         previous_thread_id = self.thread_store.get(session_key)
         reply_to_message_id = self._reply_target_message_id(msg)
         reply_in_thread = self._should_reply_in_thread(msg)
@@ -461,7 +466,7 @@ class CodexFeishuBridge:
                 if now - last_update < min_interval_sec:
                     return
                 running_footer = self._format_footer(
-                    usage=snapshot.usage if snapshot.usage.total_tokens is not None else None,
+                    usage=snapshot.usage,
                     elapsed_sec=now - started,
                     status="running",
                 )
