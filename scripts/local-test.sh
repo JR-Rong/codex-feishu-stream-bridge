@@ -37,7 +37,7 @@ fi
 # Allow local startup without real credentials.
 export FEISHU_APP_ID="${FEISHU_APP_ID:-cli_local_test}"
 export FEISHU_APP_SECRET="${FEISHU_APP_SECRET:-sec_local_test}"
-export FEISHU_STREAM_MODE="${FEISHU_STREAM_MODE:-cardkit}"
+export FEISHU_STREAM_MODE="${FEISHU_STREAM_MODE:-patch}"
 export FEISHU_REPLY_IN_THREAD="${FEISHU_REPLY_IN_THREAD:-true}"
 export FEISHU_REQUIRE_MENTION="${FEISHU_REQUIRE_MENTION:-false}"
 export FEISHU_ACK_REACTION="${FEISHU_ACK_REACTION:-OK}"

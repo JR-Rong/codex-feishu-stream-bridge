@@ -1,0 +1,22 @@
+[Unit]
+Description=Codex Feishu Stream Bridge
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=__PROJECT_DIR__
+Environment=HOME=__HOME__
+Environment=PYTHONUNBUFFERED=1
+Environment=CODEX_BIN=__CODEX_BIN__
+ExecStart=/bin/bash __PROJECT_DIR__/scripts/run-longconn.sh
+Restart=always
+RestartSec=5
+StartLimitIntervalSec=60
+StartLimitBurst=5
+KillMode=process
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target
