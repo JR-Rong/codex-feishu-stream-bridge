@@ -244,4 +244,8 @@ git push -u origin <your-branch>
 
 ## 许可证
 
-项目当前未附带许可证。若对外发布，建议先补充 `LICENSE`（如 `Apache-2.0` / `MIT`）后再推送。
+本项目采用 [MIT License](LICENSE)。
+
+```text
+许可文件见仓库根目录：LICENSE
+```
